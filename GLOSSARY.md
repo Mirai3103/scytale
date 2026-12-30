@@ -64,9 +64,29 @@ _Avoid_: Account, Member
 An Instance-level administrative privilege held by a User to manage Instance settings and Organizations.
 _Avoid_: Super Admin, Root User, Server Admin
 
+**User Session**:
+A server-tracked authenticated session for a User (Web or CLI) backed by a revocable opaque credential.
+_Avoid_: Login Token, Auth Cookie, Refresh Token
+
+**Organization Invitation**:
+A time-limited, single-use invitation granting an email address membership in an Organization upon explicit acceptance.
+_Avoid_: Org Invite, Pending Member, Placeholder User
+
 **Machine Identity**:
 A non-human workload credential holder owned by an Organization that authenticates programmatically and holds Organization and Project Memberships.
 _Avoid_: Service Account, Service Token, Bot
+
+**Universal Auth**:
+The credential-based authentication method for Machine Identities that exchanges a Client ID and Client Secret for an Access Token.
+_Avoid_: Client Credentials Auth, API Key Auth
+
+**Client Secret**:
+A revocable Universal Auth credential belonging to a Machine Identity used to mint Access Tokens.
+_Avoid_: API Key, Machine Secret, Identity Secret
+
+**Access Token**:
+A short-lived, revocable bearer credential issued to a Machine Identity to authenticate API requests within its Organization.
+_Avoid_: Identity JWT, Machine Token, Service Token
 
 **Organization Membership**:
 The explicit association binding a Principal to an Organization with its assigned Organization Role(s).
