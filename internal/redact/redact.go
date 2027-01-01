@@ -12,23 +12,30 @@ import (
 const Redacted = "[REDACTED]"
 
 // Value holds a sensitive string.
+//
+// The string is held behind a pointer so that reflection-based formatting of
+// an unexported struct field, where fmt cannot call methods, prints only an
+// address instead of the secret.
 type Value struct {
-	value string
+	value *string
 }
 
 // New wraps value.
 func New(value string) Value {
-	return Value{value: value}
+	return Value{value: &value}
 }
 
 // Reveal returns the wrapped value. Call it only where the raw value is needed.
 func (v Value) Reveal() string {
-	return v.value
+	if v.value == nil {
+		return ""
+	}
+	return *v.value
 }
 
 // IsEmpty reports whether the wrapped value is the empty string.
 func (v Value) IsEmpty() bool {
-	return v.value == ""
+	return v.Reveal() == ""
 }
 
 // String implements fmt.Stringer without revealing the value.

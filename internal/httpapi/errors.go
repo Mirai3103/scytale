@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -19,6 +18,8 @@ const (
 	problemType        = "about:blank"
 	problemContentType = "application/problem+json"
 	redactedDetail     = "invalid value"
+	malformedDetail    = "malformed request"
+	unsupportedDetail  = "unsupported content type"
 )
 
 // Code is a stable machine-readable error code. Clients may rely on it.
@@ -55,7 +56,7 @@ type Problem struct {
 	Detail    string       `json:"detail" doc:"Explanation specific to this occurrence."`
 	Code      Code         `json:"code" doc:"Stable machine-readable error code."`
 	RequestID string       `json:"request_id" doc:"Request ID, also returned in the X-Request-Id header."`
-	Errors    []FieldError `json:"errors" doc:"Per-field or per-part error details."`
+	Errors    []FieldError `json:"errors" nullable:"false" doc:"Per-field or per-part error details."`
 }
 
 // GetStatus implements huma.StatusError.
@@ -92,10 +93,12 @@ func (a *API) fallback(w http.ResponseWriter, r *http.Request) {
 	writeProblem(w, problem)
 }
 
+// allowedMethods returns the methods declared for any route matching path,
+// including templated paths such as /api/v1/organizations/{organization_id}.
 func (a *API) allowedMethods(path string) []string {
 	var methods []string
 	for _, info := range a.operations {
-		if info.Path == path {
+		if pathMatches(info.Path, path) {
 			methods = append(methods, info.Method)
 		}
 	}
@@ -104,14 +107,24 @@ func (a *API) allowedMethods(path string) []string {
 }
 
 func writeProblem(w http.ResponseWriter, problem *Problem) {
+	body, err := json.Marshal(problem)
 	w.Header().Set("Content-Type", problemContentType)
+	if err != nil {
+		w.WriteHeader(problem.Status)
+		return
+	}
+	body = append(body, '\n')
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(problem.Status)
-	_ = json.NewEncoder(w).Encode(problem)
+	_, _ = w.Write(body)
 }
 
 func init() {
-	// Huma's default ErrorDetail echoes the submitted value. Override its error
-	// factory so every validation error uses our value-free RFC 9457 model.
+	// Huma's default ErrorDetail echoes the submitted value, and its default
+	// validation matches JSON keys case-insensitively. Override both so
+	// validation errors use our value-free RFC 9457 model and keys that differ
+	// in case cannot bypass field constraints.
+	huma.ValidateStrictCasing = true
 	huma.NewError = func(status int, _ string, errs ...error) huma.StatusError {
 		return newProblem(status, errs...)
 	}
@@ -125,12 +138,18 @@ func init() {
 func newProblem(status int, errs ...error) *Problem {
 	code, detail := defaultProblem(status)
 	fields := fieldErrors(errs)
-	if status == http.StatusBadRequest {
+	switch status {
+	case http.StatusBadRequest:
 		// Huma reports JSON syntax errors with a message derived from the
 		// submitted body. Keep the location and replace the text so no part of
 		// the body can be echoed.
 		for i := range fields {
-			fields[i].Message = "malformed request"
+			fields[i].Message = malformedDetail
+		}
+	case http.StatusUnsupportedMediaType:
+		// Huma includes the submitted Content-Type value in its message.
+		for i := range fields {
+			fields[i].Message = unsupportedDetail
 		}
 	}
 	return &Problem{
@@ -188,7 +207,9 @@ func defaultProblem(status int) (Code, string) {
 	}
 }
 
-// fieldErrors converts Huma error details into value-free field errors.
+// fieldErrors converts Huma error details into field errors whose messages are
+// guaranteed to contain no submitted input and whose locations never name an
+// unknown field supplied by the caller.
 func fieldErrors(errs []error) []FieldError {
 	out := make([]FieldError, 0, len(errs))
 	for _, err := range errs {
@@ -199,48 +220,119 @@ func fieldErrors(errs []error) []FieldError {
 		if converted, ok := err.(huma.ErrorDetailer); ok {
 			detail = converted.ErrorDetail()
 		} else if !errors.As(err, &detail) {
-			out = append(out, FieldError{Location: "", Message: err.Error()})
+			out = append(out, FieldError{Location: "", Message: redactedDetail})
 			continue
 		}
 		if detail == nil {
 			continue
 		}
+		location := detail.Location
+		switch detail.Message {
+		case "unexpected property", "unknown query parameter":
+			// The location Huma built appends the submitted name. Report only
+			// the top-level location so an unknown field name is never echoed.
+			location = topLevelLocation(location)
+		}
 		out = append(out, FieldError{
-			Location: detail.Location,
-			Message:  safeMessage(detail.Message, detail.Value),
+			Location: location,
+			Message:  safeMessage(detail.Message),
 		})
 	}
 	return out
 }
 
-// safeMessage drops a message that repeats the submitted value, for example a
-// time.ParseDuration error quoting an invalid duration.
-func safeMessage(message string, value any) string {
-	if message == "" {
-		return redactedDetail
+// topLevelLocation strips every field or index segment from a Huma location,
+// leaving body, query, header, path or cookie.
+func topLevelLocation(location string) string {
+	if i := strings.IndexAny(location, ".["); i >= 0 {
+		return location[:i]
 	}
-	if value == nil || !echoesValue(message, value) {
+	return location
+}
+
+// safeMessage returns message only when it is a Huma validation message built
+// from the schema alone. Any message that may contain submitted input, such as
+// a format parser error, becomes redactedDetail.
+func safeMessage(message string) string {
+	if isValueFreeMessage(message) {
 		return message
 	}
 	return redactedDetail
 }
 
-func echoesValue(message string, value any) bool {
-	var submitted string
-	if s, ok := value.(string); ok {
-		submitted = s
-	} else {
-		submitted = fmt.Sprint(value)
-	}
-	if submitted == "" || submitted == "<nil>" {
-		return false
-	}
-	if strings.Contains(message, submitted) {
+var valueFreeMessages = map[string]struct{}{
+	"unknown query parameter": {},
+
+	"unexpected property":                                             {},
+	"write only property is non-zero":                                 {},
+	"expected value to match at least one schema but matched none":    {},
+	"expected value to match exactly one schema but matched none":     {},
+	"expected value to match exactly one schema but matched multiple": {},
+	"expected value to not match schema":                              {},
+	"expected propertyName value to be present in object":             {},
+	"expected boolean":                                            {},
+	"expected integer":                                            {},
+	"expected number":                                             {},
+	"expected string":                                             {},
+	"expected string to be base64 encoded":                        {},
+	"expected array":                                              {},
+	"expected object":                                             {},
+	"expected array items to be unique":                           {},
+	"expected string to be RFC 3339 date-time":                    {},
+	"expected string to be RFC 1123 date-time":                    {},
+	"expected string to be RFC 3339 date":                         {},
+	"expected string to be RFC 3339 time":                         {},
+	"expected string to be RFC 5890 hostname":                     {},
+	"expected string to be RFC 2673 ipv4":                         {},
+	"expected string to be RFC 2373 ipv6":                         {},
+	"expected string to be either RFC 2673 ipv4 or RFC 2373 ipv6": {},
+	"expected string to be RFC 6570 uri-template":                 {},
+	"expected string to be RFC 6901 json-pointer":                 {},
+	"expected string to be RFC 6901 relative-json-pointer":        {},
+	"expected at most one value, but received multiple values":    {},
+	"required query parameter is missing":                         {},
+	"required path parameter is missing":                          {},
+	"required header parameter is missing":                        {},
+	"required cookie parameter is missing":                        {},
+	"unparsable value":                                            {},
+	"invalid integer":                                             {},
+	"invalid float":                                               {},
+	"invalid boolean":                                             {},
+	"invalid url.URL value":                                       {},
+}
+
+// valueFreePrefixes are Huma messages whose remaining text is filled from the
+// schema only: numeric bounds, lengths, enum values, pattern text and schema
+// property names. Messages that format submitted values (email, duration, URI,
+// UUID, regular expression) are deliberately absent and become redactedDetail.
+var valueFreePrefixes = []string{
+	`expected value to be one of "`,
+	"expected number >= ",
+	"expected number > ",
+	"expected number <= ",
+	"expected number < ",
+	"expected number to be a multiple of ",
+	"expected length >= ",
+	"expected length <= ",
+	"expected array length >= ",
+	"expected array length <= ",
+	"expected object with at least ",
+	"expected object with at most ",
+	"expected string to match pattern ",
+	"expected required property ",
+	"expected property ",
+}
+
+func isValueFreeMessage(message string) bool {
+	if _, ok := valueFreeMessages[message]; ok {
 		return true
 	}
-	quoted := strconv.Quote(submitted)
-	inner := quoted[1 : len(quoted)-1]
-	return inner != submitted && strings.Contains(message, inner)
+	for _, prefix := range valueFreePrefixes {
+		if strings.HasPrefix(message, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 type domainErrorMapping struct {

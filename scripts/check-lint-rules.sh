@@ -44,6 +44,7 @@ golangci-lint run \
   ./internal/config/linttest/... \
   ./internal/postgres/linttest/... \
   ./internal/identity/linttest/... \
+  ./internal/httpapi/linttest/... \
   ./internal/linttest/... >"$output_file" 2>&1
 status=$?
 set -e
@@ -71,3 +72,4 @@ check_sample postgres_import_direction.go depguard postgres-is-infrastructure
 check_sample identity_import_direction.go depguard identity-is-domain
 check_sample env_read.go forbidigo os.Getenv
 check_sample syscall_env_read.go forbidigo syscall.Environ
+check_sample huma_register.go forbidigo huma.Register

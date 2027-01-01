@@ -133,7 +133,7 @@ func register[I, O any](
 		}
 		return out, nil
 	}
-	huma.Register(api.huma, op, mapped)
+	huma.Register(api.huma, op, mapped) //nolint:forbidigo // register is the only place that may register operations
 	api.operations = append(api.operations, OperationInfo{
 		OperationID: op.OperationID,
 		Method:      op.Method,

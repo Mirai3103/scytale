@@ -6,9 +6,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
+	"runtime/debug"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -112,7 +116,17 @@ func New(opts Options) *API {
 	mux.HandleFunc("/", api.fallback)
 	registerHealth(api, opts.Health)
 	registerInstanceStatus(api, opts.Instance, opts.BootstrapTokenRequired)
-	api.handler = withRequestObservability(opts.Logger, mux)
+
+	routes := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// ServeMux redirects non-canonical paths with an HTML page that repeats
+		// the request query, so send them straight to the RFC 9457 fallback.
+		if !isCanonicalPath(r.URL.Path) {
+			api.fallback(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	api.handler = api.withRequestObservability(routes)
 	return api
 }
 
@@ -133,7 +147,7 @@ func requestIDFromContext(ctx context.Context) string {
 	return id
 }
 
-func withRequestObservability(logger *slog.Logger, next http.Handler) http.Handler {
+func (a *API) withRequestObservability(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := newRequestID()
@@ -141,19 +155,117 @@ func withRequestObservability(logger *slog.Logger, next http.Handler) http.Handl
 		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		recorder.Header().Set(requestIDHeader, id)
 		recorder.Header().Set("Cache-Control", "no-store")
+		route := a.routeLabel(r.Method, r.URL.Path)
 
-		next.ServeHTTP(recorder, r.WithContext(ctx))
-
-		if logger != nil {
-			logger.InfoContext(ctx, "request",
-				slog.String("request_id", id),
-				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
-				slog.Int("status", recorder.status),
-				slog.Int64("duration_ms", time.Since(start).Milliseconds()),
-			)
+		logRequest := func() {
+			if a.logger != nil {
+				a.logger.InfoContext(ctx, "request",
+					slog.String("request_id", id),
+					slog.String("method", r.Method),
+					slog.String("route", route),
+					slog.Int("status", recorder.status),
+					slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+				)
+			}
 		}
+
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				logRequest()
+				return
+			}
+			if abort, ok := recovered.(error); ok && errors.Is(abort, http.ErrAbortHandler) {
+				panic(http.ErrAbortHandler)
+			}
+			if a.logger != nil {
+				// Never log the panic value: it may contain submitted input.
+				a.logger.ErrorContext(ctx, "handler panic",
+					slog.String("request_id", id),
+					slog.String("method", r.Method),
+					slog.String("route", route),
+					slog.String("stack", string(debug.Stack())),
+				)
+			}
+			if !recorder.wrote {
+				problem := newProblem(http.StatusInternalServerError)
+				problem.RequestID = id
+				writeProblem(recorder, problem)
+				_ = http.NewResponseController(recorder).Flush()
+			}
+			logRequest()
+			panic(http.ErrAbortHandler)
+		}()
+
+		if r.ContentLength > maxRequestBodyBytes {
+			problem := newProblem(http.StatusRequestEntityTooLarge)
+			problem.RequestID = id
+			writeProblem(recorder, problem)
+			return
+		}
+		if r.Body != nil {
+			// Huma stops reading at maxRequestBodyBytes+1 and reports 413, so the
+			// reader allows one byte more than the public limit.
+			r.Body = http.MaxBytesReader(recorder, r.Body, maxRequestBodyBytes+humaBodyLimitOverhead)
+		}
+		next.ServeHTTP(recorder, r.WithContext(ctx))
 	})
+}
+
+// isCanonicalPath matches net/http ServeMux path cleaning: a path is canonical
+// when it has no empty, "." or ".." segments, keeping a trailing slash.
+func isCanonicalPath(requestPath string) bool {
+	if requestPath == "" || !strings.HasPrefix(requestPath, "/") {
+		return false
+	}
+	clean := path.Clean(requestPath)
+	if strings.HasSuffix(requestPath, "/") && clean != "/" {
+		clean += "/"
+	}
+	return clean == requestPath
+}
+
+// routeLabel returns the matched route pattern, or "unmatched". Logs use this
+// instead of the raw request path so a marker in a URL path cannot reach logs.
+func (a *API) routeLabel(method, requestPath string) string {
+	var matched string
+	for _, info := range a.operations {
+		if !pathMatches(info.Path, requestPath) {
+			continue
+		}
+		if info.Method == method {
+			return info.Path
+		}
+		if matched == "" {
+			matched = info.Path
+		}
+	}
+	if matched != "" {
+		return matched
+	}
+	return "unmatched"
+}
+
+// pathMatches reports whether requestPath matches an OpenAPI path pattern.
+// A "{name}" segment matches exactly one non-empty segment.
+func pathMatches(pattern, requestPath string) bool {
+	patternSegments := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
+	pathSegments := strings.Split(strings.TrimPrefix(requestPath, "/"), "/")
+	if len(patternSegments) != len(pathSegments) {
+		return false
+	}
+	for i, segment := range patternSegments {
+		if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
+			if pathSegments[i] == "" {
+				return false
+			}
+			continue
+		}
+		if segment != pathSegments[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func newRequestID() string {

@@ -52,6 +52,20 @@ func TestValueNeverPrintsTheWrappedValue(t *testing.T) {
 	}
 }
 
+type unexportedToken struct {
+	token redact.Value
+}
+
+func TestValueInUnexportedFieldNeverPrintsTheSecret(t *testing.T) {
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	holder := unexportedToken{token: redact.New(markers.Password)}
+	for _, format := range []string{"%v", "%+v", "%#v"} {
+		got := fmt.Sprintf(format, holder)
+		checker.Check(t, "unexported field with "+format, got)
+	}
+}
+
 func TestValueNeverReachesJSONOrTextLogs(t *testing.T) {
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)

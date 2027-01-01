@@ -39,9 +39,7 @@ components:
           description: Per-field or per-part error details.
           items:
             $ref: "#/components/schemas/FieldError"
-          type:
-            - array
-            - "null"
+          type: array
         request_id:
           description: Request ID, also returned in the X-Request-Id header.
           type: string

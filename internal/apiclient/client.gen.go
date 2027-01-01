@@ -40,7 +40,7 @@ type Problem struct {
 	Detail string `json:"detail"`
 
 	// Errors Per-field or per-part error details.
-	Errors *[]FieldError `json:"errors"`
+	Errors []FieldError `json:"errors"`
 
 	// RequestId Request ID, also returned in the X-Request-Id header.
 	RequestId string `json:"request_id"`

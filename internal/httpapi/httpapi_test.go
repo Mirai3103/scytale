@@ -162,8 +162,8 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 	if entry["request_id"] != requestID {
 		t.Errorf("log request_id = %v, want %s", entry["request_id"], requestID)
 	}
-	if entry["method"] != http.MethodGet || entry["path"] != "/livez" {
-		t.Errorf("log method/path = %v/%v, want GET /livez", entry["method"], entry["path"])
+	if entry["method"] != http.MethodGet || entry["route"] != "/livez" {
+		t.Errorf("log method/route = %v/%v, want GET /livez", entry["method"], entry["route"])
 	}
 	if entry["status"] != float64(http.StatusOK) {
 		t.Errorf("log status = %v, want 200", entry["status"])

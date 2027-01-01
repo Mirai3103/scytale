@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,6 +24,8 @@ type probeBody struct {
 	Count int    `json:"count" minimum:"1" maximum:"5"`
 	Blob  string `json:"blob,omitempty"`
 	Email string `json:"email,omitempty" format:"email"`
+	Small int8   `json:"small,omitempty"`
+	Score int    `json:"score,omitempty" minimum:"100" maximum:"200"`
 }
 
 type probeInput struct {
@@ -67,6 +70,17 @@ func newProbeAPI(t *testing.T, logs *bytes.Buffer) *httpapi.API {
 	return api
 }
 
+func registerTemplatedProbe(t *testing.T, api *httpapi.API) {
+	t.Helper()
+	httpapi.Register[struct{}, probeOutput](api, httpapi.AuthUser, huma.Operation{
+		OperationID: "getOrganizationProbe",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/organizations/{organization_id}",
+	}, func(context.Context, *struct{}) (*probeOutput, error) {
+		return &probeOutput{Body: probeResult{OK: true}}, nil
+	})
+}
+
 func TestUnknownRoutesAndMethodsReturnRFC9457Problems(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -79,10 +93,12 @@ func TestUnknownRoutesAndMethodsReturnRFC9457Problems(t *testing.T) {
 		{"unknown path", http.MethodGet, "/api/v1/does-not-exist", http.StatusNotFound, httpapi.CodeNotFound, ""},
 		{"wrong method on status", http.MethodPost, "/api/v1/instance/status", http.StatusMethodNotAllowed, httpapi.CodeMethodNotAllowed, "GET"},
 		{"wrong method on health", http.MethodPost, "/livez", http.StatusMethodNotAllowed, httpapi.CodeMethodNotAllowed, "GET"},
+		{"wrong method on templated path", http.MethodPost, "/api/v1/organizations/abc", http.StatusMethodNotAllowed, httpapi.CodeMethodNotAllowed, "GET"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			api := httpapi.New(httpapi.Options{Logger: discardLogger(), Instance: staticInstanceState{}})
+			registerTemplatedProbe(t, api)
 			rec := httptest.NewRecorder()
 			api.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 			if rec.Code != tc.wantStatus {
@@ -103,47 +119,121 @@ func TestRequestErrorsFollowRFC9457WithoutEchoingValues(t *testing.T) {
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
 
-	tests := []struct {
-		name     string
-		body     string
-		wantCode httpapi.Code
-		location string
-	}{
+	type testCase struct {
+		name        string
+		body        string
+		contentType string
+		wantCode    httpapi.Code
+		check       func(t *testing.T, problem decodedProblem, rec *httptest.ResponseRecorder)
+	}
+
+	assertMessage := func(t *testing.T, problem decodedProblem, location, wantMessage string) {
+		t.Helper()
+		if got := messageAt(t, problem, location); got != wantMessage {
+			t.Errorf("errors at %q = %q, want %q", location, got, wantMessage)
+		}
+	}
+
+	tests := []testCase{
 		{
 			name:     "malformed JSON returns 400",
 			body:     `{"name":"` + markers.Password,
 			wantCode: httpapi.CodeBadRequest,
-			location: "body",
+			check: func(t *testing.T, problem decodedProblem, _ *httptest.ResponseRecorder) {
+				assertMessage(t, problem, "body", "malformed request")
+			},
 		},
 		{
 			name:     "validation failure returns 422",
 			body:     `{"name":"` + markers.Password + `","count":99,"blob":"` + markers.Key + `"}`,
 			wantCode: httpapi.CodeValidationFailed,
-			location: "body.name",
+			check: func(t *testing.T, problem decodedProblem, _ *httptest.ResponseRecorder) {
+				assertMessage(t, problem, "body.name", "expected length <= 16")
+				assertMessage(t, problem, "body.count", "expected number <= 5")
+			},
 		},
 		{
-			name:     "unknown request field is rejected",
-			body:     `{"name":"okay","count":1,"unexpected":"` + markers.Token + `"}`,
+			name:     "unknown request field is rejected without naming it",
+			body:     `{"name":"okay","count":1,"unknownField":"` + markers.Token + `"}`,
 			wantCode: httpapi.CodeValidationFailed,
-			location: "body.unexpected",
+			check: func(t *testing.T, problem decodedProblem, rec *httptest.ResponseRecorder) {
+				assertMessage(t, problem, "body", "unexpected property")
+				if strings.Contains(rec.Body.String(), "unknownField") {
+					t.Errorf("response echoes the unknown field name: %s", rec.Body.String())
+				}
+			},
+		},
+		{
+			name:     "differently cased keys cannot bypass validation",
+			body:     `{"name":"okay","count":1,"COUNT":99,"NAME":"x"}`,
+			wantCode: httpapi.CodeValidationFailed,
+			check: func(t *testing.T, problem decodedProblem, rec *httptest.ResponseRecorder) {
+				if len(problem.Errors) < 2 {
+					t.Fatalf("errors = %v, want both variant keys rejected", problem.Errors)
+				}
+				for _, field := range problem.Errors {
+					if field["location"] != "body" || field["message"] != "unexpected property" {
+						t.Errorf("error = %v, want unexpected property at body", field)
+					}
+				}
+				if strings.Contains(rec.Body.String(), "COUNT") || strings.Contains(rec.Body.String(), "NAME") {
+					t.Errorf("response echoes a submitted variant key: %s", rec.Body.String())
+				}
+			},
 		},
 		{
 			name:     "wrong JSON type is rejected",
 			body:     `{"name":["` + markers.Password + `"],"count":1}`,
 			wantCode: httpapi.CodeValidationFailed,
-			location: "body.name",
+			check: func(t *testing.T, problem decodedProblem, _ *httptest.ResponseRecorder) {
+				assertMessage(t, problem, "body.name", "expected string")
+			},
 		},
 		{
-			name:     "format error does not echo the invalid value",
-			body:     `{"name":"okay","count":1,"email":"` + markers.Password + `"}`,
+			name:     "format parser error does not echo the invalid email value",
+			body:     `{"name":"okay","count":1,"email":"a@b.com ` + markers.Password + `"}`,
 			wantCode: httpapi.CodeValidationFailed,
-			location: "body.email",
+			check: func(t *testing.T, problem decodedProblem, _ *httptest.ResponseRecorder) {
+				assertMessage(t, problem, "body.email", "invalid value")
+			},
+		},
+		{
+			name:     "small integer overflow does not echo the number",
+			body:     `{"name":"okay","count":1,"small":98765}`,
+			wantCode: httpapi.CodeValidationFailed,
+			check: func(t *testing.T, problem decodedProblem, rec *httptest.ResponseRecorder) {
+				if strings.Contains(rec.Body.String(), "98765") {
+					t.Errorf("response echoes the submitted number: %s", rec.Body.String())
+				}
+				assertMessage(t, problem, "body", "invalid value")
+			},
+		},
+		{
+			name:     "schema bound message is not over-redacted",
+			body:     `{"name":"okay","count":1,"score":1}`,
+			wantCode: httpapi.CodeValidationFailed,
+			check: func(t *testing.T, problem decodedProblem, _ *httptest.ResponseRecorder) {
+				assertMessage(t, problem, "body.score", "expected number >= 100")
+			},
+		},
+		{
+			name:        "unsupported content type does not echo the value",
+			body:        `{"name":"okay","count":1}`,
+			contentType: markers.Token + "/x",
+			wantCode:    httpapi.CodeUnsupportedMediaType,
+			check: func(t *testing.T, problem decodedProblem, _ *httptest.ResponseRecorder) {
+				assertMessage(t, problem, "body", "unsupported content type")
+			},
 		},
 		{
 			name:     "internal error is generic",
 			body:     `{"name":"internal","count":1,"blob":"` + markers.Key + `"}`,
 			wantCode: httpapi.CodeInternal,
-			location: "",
+			check: func(t *testing.T, problem decodedProblem, _ *httptest.ResponseRecorder) {
+				if len(problem.Errors) != 0 {
+					t.Errorf("errors = %v, want empty", problem.Errors)
+				}
+			},
 		},
 	}
 	for _, tc := range tests {
@@ -151,25 +241,16 @@ func TestRequestErrorsFollowRFC9457WithoutEchoingValues(t *testing.T) {
 			var logs bytes.Buffer
 			api := newProbeAPI(t, &logs)
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/probe", strings.NewReader(tc.body))
-			req.Header.Set("Content-Type", "application/json")
+			contentType := tc.contentType
+			if contentType == "" {
+				contentType = "application/json"
+			}
+			req.Header.Set("Content-Type", contentType)
 			rec := httptest.NewRecorder()
 			api.ServeHTTP(rec, req)
 
 			problem := decodeProblemDocument(t, rec, tc.wantCode)
-			if tc.location != "" {
-				if len(problem.Errors) == 0 {
-					t.Fatal("errors[] is empty, want at least one field error")
-				}
-				found := false
-				for _, field := range problem.Errors {
-					if field["location"] == tc.location {
-						found = true
-					}
-				}
-				if !found {
-					t.Errorf("errors locations = %v, want %q", problem.Errors, tc.location)
-				}
-			}
+			tc.check(t, problem, rec)
 			checker.Check(t, "response body", rec.Body.String())
 			checker.Check(t, "logs", logs.String())
 			for name, values := range rec.Header() {
@@ -177,6 +258,17 @@ func TestRequestErrorsFollowRFC9457WithoutEchoingValues(t *testing.T) {
 			}
 		})
 	}
+}
+
+func messageAt(t *testing.T, problem decodedProblem, location string) string {
+	t.Helper()
+	for _, field := range problem.Errors {
+		if field["location"] == location {
+			return field["message"]
+		}
+	}
+	t.Fatalf("no error at location %q; errors = %v", location, problem.Errors)
+	return ""
 }
 
 func TestUnknownQueryParameterIsRejectedWithoutEcho(t *testing.T) {
@@ -190,8 +282,11 @@ func TestUnknownQueryParameterIsRejectedWithoutEcho(t *testing.T) {
 	api.ServeHTTP(rec, req)
 
 	problem := decodeProblemDocument(t, rec, httpapi.CodeValidationFailed)
-	if len(problem.Errors) == 0 || problem.Errors[0]["location"] != "query.key" {
-		t.Errorf("errors = %v, want location query.key", problem.Errors)
+	if len(problem.Errors) == 0 || problem.Errors[0]["location"] != "query" || problem.Errors[0]["message"] != "unknown query parameter" {
+		t.Errorf("errors = %v, want unknown query parameter at query", problem.Errors)
+	}
+	if strings.Contains(rec.Body.String(), "key") {
+		t.Errorf("response echoes the unknown query parameter name: %s", rec.Body.String())
 	}
 	checker.Check(t, "response body", rec.Body.String())
 	checker.Check(t, "logs", logs.String())
@@ -200,8 +295,64 @@ func TestUnknownQueryParameterIsRejectedWithoutEcho(t *testing.T) {
 	}
 }
 
+func TestNonCanonicalPathUsesProblemFallbackWithoutEcho(t *testing.T) {
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	var logs bytes.Buffer
+	api := newProbeAPI(t, &logs)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1//instance/status?token="+url.QueryEscape(markers.Token), nil)
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404 problem instead of a redirect (%s)", rec.Code, rec.Body.String())
+	}
+	if location := rec.Header().Get("Location"); location != "" {
+		t.Errorf("Location = %q, want no redirect", location)
+	}
+	decodeProblemDocument(t, rec, httpapi.CodeNotFound)
+	checker.Check(t, "response body", rec.Body.String())
+	checker.Check(t, "logs", logs.String())
+	for name, values := range rec.Header() {
+		checker.Check(t, "response header "+name, strings.Join(values, "\n"))
+	}
+}
+
+func TestRequestLogsUseMatchedRoutePatternInsteadOfRawPath(t *testing.T) {
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	var logs bytes.Buffer
+	api := newProbeAPI(t, &logs)
+	registerTemplatedProbe(t, api)
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/organizations/"+markers.Key, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("templated route status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	output := logs.String()
+	if !strings.Contains(output, `"route":"/api/v1/organizations/{organization_id}"`) {
+		t.Errorf("logs = %s, want matched route pattern", output)
+	}
+	checker.Check(t, "logs", output)
+
+	logs.Reset()
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/unknown/"+markers.Token, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown path status = %d, want 404", rec.Code)
+	}
+	output = logs.String()
+	if !strings.Contains(output, `"route":"unmatched"`) {
+		t.Errorf("logs = %s, want unmatched route label", output)
+	}
+	checker.Check(t, "logs", output)
+}
+
 func TestRequestBodyLimitIsOneMiB(t *testing.T) {
-	api := newProbeAPI(t, nil)
+	var logs bytes.Buffer
+	api := newProbeAPI(t, &logs)
 	bodyOfSize := func(total int) string {
 		const prefix = `{"name":"okay","count":1,"blob":"`
 		const suffix = `"}`
@@ -225,13 +376,41 @@ func TestRequestBodyLimitIsOneMiB(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	api.ServeHTTP(rec, req)
-
 	problem := decodeProblemDocument(t, rec, httpapi.CodePayloadTooLarge)
 	if !strings.Contains(problem.Detail, "1 MiB") {
 		t.Errorf("detail = %q, want the 1 MiB limit", problem.Detail)
 	}
 	if strings.Contains(rec.Body.String(), "1048577") {
 		t.Errorf("response exposes the internal body limit arithmetic: %s", rec.Body.String())
+	}
+
+	t.Run("declared oversized body on an operation without a body", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/instance/status", strings.NewReader(strings.Repeat("a", 2<<20)))
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		decodeProblemDocument(t, rec, httpapi.CodePayloadTooLarge)
+	})
+
+	t.Run("chunked oversized body on a body operation", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/probe", strings.NewReader(bodyOfSize(1<<20+1)))
+		req.Header.Set("Content-Type", "application/json")
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		decodeProblemDocument(t, rec, httpapi.CodePayloadTooLarge)
+	})
+}
+
+func expectedSecurity(mode httpapi.AuthMode) []map[string][]string {
+	switch mode {
+	case httpapi.AuthPublic:
+		return nil
+	case httpapi.AuthUser:
+		return []map[string][]string{{"sessionCookie": {}}}
+	case httpapi.AuthPrincipal:
+		return []map[string][]string{{"sessionCookie": {}}, {"bearerToken": {}}}
+	default:
+		return nil
 	}
 }
 
@@ -260,11 +439,8 @@ func TestEveryOperationDeclaresAuthenticationMode(t *testing.T) {
 		if mode != string(info.Auth) {
 			t.Errorf("%s %s documents mode %q, want %q", info.Method, info.Path, mode, info.Auth)
 		}
-		if info.Auth != httpapi.AuthPublic {
-			t.Errorf("%s %s is %q; this ticket registers only public operations", info.Method, info.Path, info.Auth)
-		}
-		if len(op.Security) != 0 {
-			t.Errorf("%s %s is public but documents security %v", info.Method, info.Path, op.Security)
+		if want := expectedSecurity(info.Auth); !reflect.DeepEqual(op.Security, want) {
+			t.Errorf("%s %s security = %v, want %v for mode %q", info.Method, info.Path, op.Security, want, info.Auth)
 		}
 	}
 }
@@ -288,25 +464,16 @@ func TestProtectedOperationsDocumentTheirSecurityRequirements(t *testing.T) {
 	if got := userOp.Extensions["x-scytale-auth"]; got != string(httpapi.AuthUser) {
 		t.Errorf("user probe x-scytale-auth = %v, want user", got)
 	}
-	if len(userOp.Security) != 1 || len(userOp.Security[0]) != 1 {
-		t.Fatalf("user probe security = %v, want session cookie only", userOp.Security)
-	}
-	if _, ok := userOp.Security[0]["sessionCookie"]; !ok {
-		t.Errorf("user probe security = %v, want sessionCookie requirement", userOp.Security)
+	if !reflect.DeepEqual(userOp.Security, expectedSecurity(httpapi.AuthUser)) {
+		t.Errorf("user probe security = %v, want %v", userOp.Security, expectedSecurity(httpapi.AuthUser))
 	}
 
 	principalOp := operationAt(t, api.OpenAPI().Paths["/api/v1/principal-probe"], http.MethodGet)
 	if got := principalOp.Extensions["x-scytale-auth"]; got != string(httpapi.AuthPrincipal) {
 		t.Errorf("principal probe x-scytale-auth = %v, want principal", got)
 	}
-	if len(principalOp.Security) != 2 {
-		t.Fatalf("principal probe security = %v, want session cookie or bearer requirement", principalOp.Security)
-	}
-	if _, ok := principalOp.Security[0]["sessionCookie"]; !ok {
-		t.Errorf("principal probe security = %v, want sessionCookie requirement", principalOp.Security)
-	}
-	if _, ok := principalOp.Security[1]["bearerToken"]; !ok {
-		t.Errorf("principal probe security = %v, want bearerToken requirement", principalOp.Security)
+	if !reflect.DeepEqual(principalOp.Security, expectedSecurity(httpapi.AuthPrincipal)) {
+		t.Errorf("principal probe security = %v, want %v", principalOp.Security, expectedSecurity(httpapi.AuthPrincipal))
 	}
 }
 
@@ -327,59 +494,67 @@ func TestRegisterRejectsMissingOrInvalidAuthMode(t *testing.T) {
 	}
 }
 
-func TestPlantedMarkersNeverReachErrorsLogsOrURLs(t *testing.T) {
-	markers := testleak.NewMarkers(t)
-	checker := testleak.NewChecker(markers)
+// leakRequest builds a request whose query, headers and body all carry the
+// planted markers.
+func leakRequest(method, target string, markers testleak.Markers) *http.Request {
+	body := `{"name":"` + markers.Password + `","count":99,"blob":"` + markers.Key + `","unexpected":"` + markers.Token + `"}`
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+markers.Token)
+	req.Header.Set("Cookie", "session="+markers.Password)
+	req.Header.Set("X-Key-Marker", markers.Key)
+	return req
+}
+
+func TestNoOperationLeaksPlantedMarkers(t *testing.T) {
 	var logs bytes.Buffer
 	api := newProbeAPI(t, &logs)
 
-	requests := []struct {
-		name   string
-		method string
-		target string
-		body   string
-	}{
-		{
-			name:   "validation errors with markers everywhere",
-			method: http.MethodPost,
-			target: "/api/v1/probe?token=" + url.QueryEscape(markers.Token),
-			body: `{"name":"` + markers.Password + `","count":99,"blob":"` + markers.Key +
-				`","unexpected":"` + markers.Token + `"}`,
+	builders := map[string]func(testleak.Markers) *http.Request{
+		"GET /livez": func(markers testleak.Markers) *http.Request {
+			return leakRequest(http.MethodGet, "/livez?probe="+url.QueryEscape(markers.Token), markers)
 		},
-		{
-			name:   "malformed body with markers",
-			method: http.MethodPost,
-			target: "/api/v1/probe",
-			body:   `{"name":"` + markers.Password + `","blob":"` + markers.Key + `","token":"` + markers.Token,
+		"GET /readyz": func(markers testleak.Markers) *http.Request {
+			return leakRequest(http.MethodGet, "/readyz?probe="+url.QueryEscape(markers.Token), markers)
 		},
-		{
-			name:   "unknown query parameter with key marker",
-			method: http.MethodGet,
-			target: "/api/v1/instance/status?key=" + url.QueryEscape(markers.Key),
+		"GET /api/v1/instance/status": func(markers testleak.Markers) *http.Request {
+			return leakRequest(http.MethodGet, "/api/v1/instance/status?key="+url.QueryEscape(markers.Key), markers)
+		},
+		"POST /api/v1/probe": func(markers testleak.Markers) *http.Request {
+			return leakRequest(http.MethodPost, "/api/v1/probe?token="+url.QueryEscape(markers.Token), markers)
 		},
 	}
-	for _, tc := range requests {
-		t.Run(tc.name, func(t *testing.T) {
-			before := logs.Len()
-			req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
-			if tc.body != "" {
-				req.Header.Set("Content-Type", "application/json")
-			}
-			req.Header.Set("Authorization", "Bearer "+markers.Token)
-			req.Header.Set("Cookie", "session="+markers.Password)
-			rec := httptest.NewRecorder()
-			api.ServeHTTP(rec, req)
 
-			if rec.Code < 400 {
-				t.Fatalf("status = %d, want an error response (%s)", rec.Code, rec.Body.String())
-			}
+	operations := api.Operations()
+	covered := 0
+	for _, info := range operations {
+		key := info.Method + " " + info.Path
+		build, ok := builders[key]
+		if !ok {
+			t.Errorf("operation %s has no leak test data", key)
+			continue
+		}
+		covered++
+		t.Run(key, func(t *testing.T) {
+			markers := testleak.NewMarkers(t)
+			checker := testleak.NewChecker(markers)
+			before := logs.Len()
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, build(markers))
 			requestLogs := logs.String()[before:]
-			checker.Check(t, "error body", rec.Body.String())
+
+			checker.Check(t, "response body", rec.Body.String())
 			checker.Check(t, "request logs", requestLogs)
 			for name, values := range rec.Header() {
 				checker.Check(t, "response header "+name, strings.Join(values, "\n"))
 			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
 		})
+	}
+	if covered != len(builders) {
+		t.Errorf("covered %d operations but test data has %d entries", covered, len(builders))
 	}
 }
 

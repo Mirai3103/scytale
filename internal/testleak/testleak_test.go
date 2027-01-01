@@ -4,44 +4,54 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/Mirai3103/scytale/internal/testleak"
 )
 
-func TestCheckerFindsEveryMarkerRawAndEncoded(t *testing.T) {
+func TestCheckerFindsIndependentlyBuiltEncodings(t *testing.T) {
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
 
-	if checker.Find("a clean string") != "" {
-		t.Fatalf("Find(clean) = %q, want empty", checker.Find("a clean string"))
+	encodeURIComponent := strings.NewReplacer(
+		" ", "%20",
+		"/", "%2F",
+		"+", "%2B",
+		"=", "%3D",
+	).Replace
+
+	samples := map[string]string{
+		"raw password":              markers.Password,
+		"raw token":                 markers.Token,
+		"raw key":                   markers.Key,
+		"base64 user:password":      base64.StdEncoding.EncodeToString([]byte("user:" + markers.Password)),
+		"base64 Bearer token":       base64.StdEncoding.EncodeToString([]byte("Bearer " + markers.Token)),
+		"base64 URL key+trailing":   base64.RawURLEncoding.EncodeToString([]byte(markers.Key + "trailing bytes")),
+		"base64 password+suffix":    base64.StdEncoding.EncodeToString([]byte(markers.Password + "and more")),
+		"base64 prefix1+password":   base64.RawStdEncoding.EncodeToString([]byte("x" + markers.Password)),
+		"base64 prefix2+password":   base64.StdEncoding.EncodeToString([]byte("xy" + markers.Password)),
+		"url.URL path":              (&url.URL{Path: markers.Password}).String(),
+		"query escape":              url.QueryEscape(markers.Password),
+		"encodeURIComponent":        encodeURIComponent(markers.Password),
+		"lowercase percent":         strings.ToLower(encodeURIComponent(markers.Password)),
+		"double encodeURIComponent": encodeURIComponent(encodeURIComponent(markers.Password)),
 	}
-	for _, marker := range []struct{ kind, value string }{
-		{"password", markers.Password},
-		{"token", markers.Token},
-		{"key", markers.Key},
-	} {
-		encodings := map[string]string{
-			"raw":            marker.value,
-			"base64":         base64.StdEncoding.EncodeToString([]byte(marker.value)),
-			"base64 raw":     base64.RawStdEncoding.EncodeToString([]byte(marker.value)),
-			"base64 URL":     base64.URLEncoding.EncodeToString([]byte(marker.value)),
-			"base64 URL raw": base64.RawURLEncoding.EncodeToString([]byte(marker.value)),
-			"URL query":      url.QueryEscape(marker.value),
-			"URL path":       url.PathEscape(marker.value),
+	for name, sample := range samples {
+		if hit := checker.Find("prefix " + sample + " suffix"); hit == "" {
+			t.Errorf("Find() did not detect sample %q (%s)", name, sample)
 		}
-		for name, encoded := range encodings {
-			if hit := checker.Find("prefix " + encoded + " suffix"); hit == "" {
-				t.Errorf("Find() did not detect %s marker encoded as %s", marker.kind, name)
-			}
-		}
-		jsonBody, err := json.Marshal(map[string]string{"value": marker.value})
-		if err != nil {
-			t.Fatalf("marshal JSON: %v", err)
-		}
-		if checker.Find(string(jsonBody)) == "" {
-			t.Errorf("Find() did not detect %s marker in a JSON body", marker.kind)
-		}
+	}
+
+	jsonBody, err := json.Marshal(map[string]string{"value": markers.Token})
+	if err != nil {
+		t.Fatalf("marshal JSON: %v", err)
+	}
+	if checker.Find(string(jsonBody)) == "" {
+		t.Error("Find() did not detect a marker in a JSON body")
+	}
+	if hit := checker.Find("a clean string"); hit != "" {
+		t.Errorf("Find(clean) = %q, want empty", hit)
 	}
 }
 

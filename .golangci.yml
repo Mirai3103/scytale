@@ -77,6 +77,8 @@ linters:
           msg: "read environment variables only in internal/config"
         - pattern: '^syscall\.(Getenv|Setenv|Environ)$'
           msg: "read environment variables only in internal/config"
+        - pattern: '^huma\.Register$'
+          msg: "call huma.Register only inside register() in internal/httpapi/operations.go"
   exclusions:
     rules:
       - path: '^internal/config/'

@@ -37,8 +37,8 @@ tasks:
     cmds:
       - task: generate
       - |
-        changed="$(git diff --name-only -- openapi.yaml internal/apiclient internal/identity/internal/db)
-        $(git ls-files --others --exclude-standard -- openapi.yaml internal/apiclient internal/identity/internal/db)"
+        changed="$(git diff --name-only -- openapi.yaml internal/apiclient 'internal/*/internal/db/*')
+        $(git ls-files --others --exclude-standard -- openapi.yaml internal/apiclient 'internal/*/internal/db/*')"
         if [ -n "$(printf '%s' "$changed" | tr -d '[:space:]')" ]; then
           echo "generated output is stale; run 'task generate' and stage the result:"
           echo "$changed"
