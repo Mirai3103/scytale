@@ -1,0 +1,25 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "schedule:weekly"
+  ],
+  "minimumReleaseAge": "7 days",
+  "packageRules": [
+    {
+      "groupName": "Go dependencies",
+      "groupSlug": "go-dependencies",
+      "matchManagers": ["gomod"]
+    },
+    {
+      "groupName": "GitHub Actions",
+      "groupSlug": "github-actions",
+      "matchManagers": ["github-actions"]
+    },
+    {
+      "groupName": "Docker images",
+      "groupSlug": "docker-images",
+      "matchManagers": ["docker-compose", "dockerfile"]
+    }
+  ]
+}
