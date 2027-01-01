@@ -88,6 +88,12 @@ func (a *API) fallback(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, problem)
 		return
 	}
+	if a.ui != nil && !isAPIPath(r.URL.Path) {
+		// Non-API paths belong to the single-page application, including
+		// client-side routes that have no server route of their own.
+		a.ui.ServeHTTP(w, r)
+		return
+	}
 	problem := problemFor(http.StatusNotFound, CodeNotFound, "The resource was not found.")
 	problem.RequestID = requestID
 	writeProblem(w, problem)
@@ -109,6 +115,7 @@ func (a *API) allowedMethods(path string) []string {
 func writeProblem(w http.ResponseWriter, problem *Problem) {
 	body, err := json.Marshal(problem)
 	w.Header().Set("Content-Type", problemContentType)
+	w.Header().Set("Cache-Control", "no-store")
 	if err != nil {
 		w.WriteHeader(problem.Status)
 		return

@@ -11,3 +11,7 @@ regexes = [
   '''wJalrXUtnFEMI/K7MDENG''',
   '''abc123-xyz789-secret-key''',
 ]
+
+[[allowlists]]
+description = "Installed web dependencies and local build or test output"
+paths = ['''^web/(node_modules|dist|playwright-report|test-results)/''']
