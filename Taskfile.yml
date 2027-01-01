@@ -18,13 +18,13 @@ tasks:
 
   check:
     desc: Fast checks that need no database (format, vet, lint, lint rules, tidy, vulnerabilities)
-    deps:
-      - fmt-check
-      - vet
-      - lint
-      - lint-rules
-      - tidy-check
-      - vuln
+    cmds:
+      - task: fmt-check
+      - task: vet
+      - task: tidy-check
+      - task: vuln
+      - task: lint
+      - task: lint-rules
 
   fmt-check:
     desc: Fail when Go files are not gofmt-formatted
