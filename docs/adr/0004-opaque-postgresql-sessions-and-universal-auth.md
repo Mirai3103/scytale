@@ -21,3 +21,7 @@ Scytale v1 makes five deliberate clean-room authentication departures from Infis
 - **Fail-closed IP and anti-enumeration posture**: Universal Auth login and API CIDR allowlists resolve client IPs strictly from TCP `RemoteAddr` unless `SCYTALE_TRUSTED_PROXIES` explicitly trusts the immediate proxy hop; password login runs dummy Argon2id verification on unknown/disabled emails and keys escalating temporary lockout on hashed normalized email across both existing and non-existing addresses.
 - **Zero-SMTP self-hosted operability**: Fresh Instances bootstrap atomically (Web setup or headless `scytale-server bootstrap`, optionally gated by `SCYTALE_BOOTSTRAP_TOKEN`) with a human **Instance Admin** and initial **Organization** only; invitations (72h TTL) and password resets (1h TTL) always work via copyable one-time links and `scytale-server reset-password` break-glass, upgrading seamlessly to email dispatch when optional SMTP is configured.
 - **Clean additive path post-v1**: TOTP/WebAuthn MFA (encrypted under the **System DEK**), additional Machine Identity auth methods (OIDC, Kubernetes, AWS/GCP/Azure), periodic indefinite-renewal tokens, and per-Organization SSO enforcement plug into the existing session, `System DEK`, and auth-method seams without breaking v1 schemas or credentials.
+
+## Addendum: When the Bootstrap Token Is Required
+
+ADR-0010 narrows the optional `SCYTALE_BOOTSTRAP_TOKEN` above. Web setup requires it unless `SCYTALE_PUBLIC_URL` is a loopback address. `scytale-server bootstrap` on the host works without it.

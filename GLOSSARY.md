@@ -57,7 +57,7 @@ _Avoid_: Secret Tag, Label
 ### Identity & Access
 
 **Principal**:
-Any authenticated caller — either a User or a Machine Identity — evaluated uniformly by authorization and recorded in audit logs.
+Any authenticated caller — either a User or a Machine Identity — evaluated uniformly by authorization.
 _Avoid_: Actor, Subject, Caller
 
 **User**:
@@ -111,6 +111,24 @@ _Avoid_: Subject, Privilege, Scope
 **Permission Rule**:
 An authorization statement inside a Role combining an effect, one or more Permissions, and optional scope conditions.
 _Avoid_: Policy, Access Rule
+
+### Audit
+
+**Audit Event**:
+An immutable record of one action or refused attempt, belonging to exactly one Instance, Organization, or Project.
+_Avoid_: Audit Entry, Log Line, Activity
+
+**Audit Log**:
+The append-only collection of Audit Events visible at an Instance, Organization, or Project.
+_Avoid_: Activity Log, Event Log, Audit Trail
+
+**Audit Actor**:
+The originator recorded on an Audit Event: a User, a Machine Identity, a Server Operator, the System, or an Unauthenticated caller.
+_Avoid_: Principal (only the User and Machine Identity kinds are Principals)
+
+**Server Operator**:
+A person who runs Scytale's server commands on the host, acting outside any User Session.
+_Avoid_: Instance Admin, Sysadmin, Root User
 
 ### Encryption & Keys
 
