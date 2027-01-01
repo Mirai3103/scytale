@@ -21,3 +21,10 @@ Scytale v1 makes five deliberate clean-room behavioral departures from Infisical
 - **Plaintext reference index without secret leakage**: Because Secret values are encrypted at rest (ADR-0001), write paths extract only target reference pointers into a plaintext index to power read-only "Referenced by" warnings on rename or delete without decrypting unrelated Secrets.
 - **Recoverable deletes without soft-delete limbo**: Deleting a live Secret immediately frees its `key` and cascades its Personal Overrides while retaining its immutable Secret Versions under its Folder until explicitly purged or until the Folder/Environment/Project is hard-deleted (preserving immediate ADR-0001 crypto-shredding on Project/Organization delete).
 - **Clean additive path post-v1**: Folder PIT commits, `ProjectFolderGrant`, encrypted custom secret metadata, Static Secret Validation Rules, and YAML/CSV/template import-export formats can all be layered on without breaking v1 stored ciphertexts or semantics.
+
+## Addendum: Literal `${...}` in `.env` Import
+
+A single-quoted `.env` value is literal, but storing `'${X}'` verbatim would turn it into a live **Secret Reference** on the next read. `.env` import therefore writes every `${` inside a single-quoted value as `$${`. Double-quoted and unquoted values are stored unchanged, so `${X}` there remains a Secret Reference.
+
+- **Expansion is a single pass**: The resolver turns `$${X}` into the text `${X}` and never scans its own output again. A literal stays literal when read directly or through another Secret that references it.
+- **Only raw exports round-trip**: Exporting with references resolved emits the plain text `${X}` in double quotes, and importing that file again would create a Secret Reference. Exporting raw values keeps `$${X}`.
