@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { seedStoredValue } from "./test/browser-storage";
 import { setSystemColorScheme } from "./test/match-media";
 
 describe("theme bootstrap script", () => {
@@ -10,7 +11,7 @@ describe("theme bootstrap script", () => {
   // test must load a fresh module instance. A static import cannot run per test.
 
   it("applies the stored preference before the app renders", async () => {
-    window.localStorage.setItem("scytale.theme", "dark");
+    seedStoredValue("scytale.theme", "dark");
     await import("./theme");
     expect(document.documentElement.dataset.theme).toBe("dark");
   });
@@ -25,12 +26,29 @@ describe("theme bootstrap script", () => {
   });
 
   it("does not follow system changes when the User chose a theme", async () => {
-    window.localStorage.setItem("scytale.theme", "light");
+    seedStoredValue("scytale.theme", "light");
     setSystemColorScheme("dark");
     await import("./theme");
     expect(document.documentElement.dataset.theme).toBe("light");
 
     setSystemColorScheme("light");
     expect(document.documentElement.dataset.theme).toBe("light");
+  });
+
+  it("keeps a chosen Light theme when storage rejects reads and writes", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage denied");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage denied");
+    });
+    setSystemColorScheme("light");
+    await import("./theme");
+    const { chooseTheme } = await import("./lib/theme");
+
+    chooseTheme("light");
+    setSystemColorScheme("dark");
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement).not.toHaveClass("dark");
   });
 });

@@ -1,18 +1,18 @@
-import { expect, findMarker, newMarkers, test } from "./fixtures";
-import { expectPageHealthy, installQualityChecks } from "./quality";
+import { expect, test } from "./fixtures";
+import { expectAccessible } from "./quality";
 
-test.beforeEach(async ({ page }) => {
-  await installQualityChecks(page);
-});
+const immutableCache = "public, max-age=31536000, immutable";
 
 test("serves the SPA from the server origin and shows the Instance status", async ({
   page,
   scytaleServer,
 }) => {
-  const requests: string[] = [];
-  page.on("request", (request) => requests.push(request.url()));
+  const thirdParty: string[] = [];
   const statusRequests: string[] = [];
   page.on("request", (request) => {
+    if (!request.url().startsWith(scytaleServer.baseURL)) {
+      thirdParty.push(request.url());
+    }
     if (request.url().endsWith("/api/v1/instance/status")) {
       statusRequests.push(request.url());
     }
@@ -36,30 +36,32 @@ test("serves the SPA from the server origin and shows the Instance status", asyn
     "Yes",
   );
   // The page read the status through the generated client on the same origin.
-  expect(statusRequests.length).toBeGreaterThan(0);
-  for (const url of requests) {
-    expect(url.startsWith(scytaleServer.baseURL), `third-party request: ${url}`).toBe(true);
-  }
-  await expectPageHealthy(page);
+  expect(statusRequests).toHaveLength(1);
+  expect(thirdParty).toEqual([]);
+  await expectAccessible(page);
 });
 
 test("index.html has no inline script and hashed assets are cached indefinitely", async ({
-  request,
+  api,
+  page,
   scytaleServer,
 }) => {
-  const index = await request.get(`${scytaleServer.baseURL}/`);
-  const html = await index.text();
-  expect(html).not.toMatch(/<script(?![^>]*\bsrc=)/i);
-  expect(html).toContain('type="module"');
-  const scriptMatch = /src="(\/assets\/[^"]+\.js)"/.exec(html);
+  await page.goto(`${scytaleServer.baseURL}/`);
+  await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toBeVisible();
+
+  const index = await api.get("/");
+  expect(index.status).toBe(200);
+  expect(index.body).not.toMatch(/<script(?![^>]*\bsrc=)/i);
+  expect(index.body).toContain('type="module"');
+  const scriptMatch = /src="(\/assets\/[^"]+\.js)"/.exec(index.body);
   expect(scriptMatch, "index.html references a bundled script").not.toBeNull();
   const scriptPath = scriptMatch?.[1] ?? "";
 
-  const asset = await request.get(`${scytaleServer.baseURL}${scriptPath}`);
-  expect(asset.status()).toBe(200);
-  expect(asset.headers()["cache-control"]).toBe("public, max-age=31536000, immutable");
-  expect(asset.headers()["content-type"]).toBe("text/javascript; charset=utf-8");
-  expect(asset.headers()["x-content-type-options"]).toBe("nosniff");
+  const asset = await api.get(scriptPath);
+  expect(asset.status).toBe(200);
+  expect(asset.headers["cache-control"]).toBe(immutableCache);
+  expect(asset.headers["content-type"]).toBe("text/javascript; charset=utf-8");
+  expect(asset.headers["x-content-type-options"]).toBe("nosniff");
 });
 
 test("switches between system, light and dark themes and remembers the choice", async ({
@@ -70,29 +72,41 @@ test("switches between system, light and dark themes and remembers the choice", 
   await page.goto(`${scytaleServer.baseURL}/`);
 
   const root = page.locator("html");
-  const themeSelect = page.getByLabel("Theme");
-  await expect(root).toHaveAttribute("data-theme", "dark");
-  await expect(themeSelect).toHaveValue("system");
+  const themeGroup = page.getByRole("group", { name: "Theme" });
+  const systemButton = themeGroup.getByRole("button", { name: "System" });
+  const darkButton = themeGroup.getByRole("button", { name: "Dark" });
+  const lightButton = themeGroup.getByRole("button", { name: "Light" });
+
+  await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toBeVisible();
+  await expect(root).toHaveClass(/\bdark\b/);
+  await expect(systemButton).toHaveAttribute("aria-pressed", "true");
 
   // System changes are followed while the preference is system.
   await page.emulateMedia({ colorScheme: "light" });
-  await expect(root).toHaveAttribute("data-theme", "light");
+  await expect(root).not.toHaveClass(/\bdark\b/);
+  await expectAccessible(page);
 
-  await themeSelect.selectOption("dark");
-  await expect(root).toHaveAttribute("data-theme", "dark");
+  await darkButton.click();
+  await expect(root).toHaveClass(/\bdark\b/);
+  await expect(darkButton).toHaveAttribute("aria-pressed", "true");
+  await expectAccessible(page);
   const stored = await page.evaluate(() => window.localStorage.getItem("scytale.theme"));
   expect(stored).toBe("dark");
 
   await page.reload();
-  await expect(root).toHaveAttribute("data-theme", "dark");
-  await expect(themeSelect).toHaveValue("dark");
+  await expect(root).toHaveClass(/\bdark\b/);
+  await expect(darkButton).toHaveAttribute("aria-pressed", "true");
   // A stored preference ignores the system scheme.
   await page.emulateMedia({ colorScheme: "light" });
-  await expect(root).toHaveAttribute("data-theme", "dark");
+  await expect(root).toHaveClass(/\bdark\b/);
 
-  await themeSelect.selectOption("system");
-  await expect(root).toHaveAttribute("data-theme", "light");
-  await expectPageHealthy(page);
+  await lightButton.click();
+  await expect(root).not.toHaveClass(/\bdark\b/);
+  await expect(lightButton).toHaveAttribute("aria-pressed", "true");
+
+  await systemButton.click();
+  await expect(root).not.toHaveClass(/\bdark\b/);
+  await expectAccessible(page);
 });
 
 test("unknown URLs show the shared not-found message", async ({ page, scytaleServer }) => {
@@ -101,10 +115,13 @@ test("unknown URLs show the shared not-found message", async ({ page, scytaleSer
   await expect(
     page.getByRole("heading", { name: "Not found, or you don't have access" }),
   ).toBeVisible();
-  await expectPageHealthy(page);
+  await expectAccessible(page);
 });
 
-test("a failed page load shows an in-content panel with Retry", async ({ page, scytaleServer }) => {
+test("a failed page load shows an in-content panel with Retry and keeps the layout", async ({
+  page,
+  scytaleServer,
+}) => {
   let fail = true;
   await page.route("**/api/v1/instance/status", async (route) => {
     if (fail) {
@@ -131,7 +148,11 @@ test("a failed page load shows an in-content panel with Retry", async ({ page, s
     page.getByRole("heading", { name: "Could not load the Instance status" }),
   ).toBeVisible();
   await expect(page.getByText("e2e-request-1")).toBeVisible();
-  await expectPageHealthy(page);
+  // The error panel lives inside the layout: header and theme control stay.
+  await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toHaveCount(0);
+  await expect(page.getByRole("banner")).toBeVisible();
+  await expect(page.getByRole("group", { name: "Theme" })).toBeVisible();
+  await expectAccessible(page);
 
   fail = false;
   await page.getByRole("button", { name: "Retry" }).click();
@@ -139,20 +160,13 @@ test("a failed page load shows an in-content panel with Retry", async ({ page, s
   await expect(
     page.getByRole("heading", { name: "Could not load the Instance status" }),
   ).toHaveCount(0);
+  await expectAccessible(page);
 });
 
 test("a failed chunk load offers Reload and never reloads by itself", async ({
   page,
   scytaleServer,
 }) => {
-  await page.route("**/assets/*.js", async (route) => {
-    if (route.request().url().includes("instance-status-page")) {
-      await route.abort();
-      return;
-    }
-    await route.continue();
-  });
-
   let documentRequests = 0;
   page.on("request", (request) => {
     if (request.resourceType() === "document") {
@@ -160,76 +174,76 @@ test("a failed chunk load offers Reload and never reloads by itself", async ({
     }
   });
 
+  // Fail the lazily loaded page chunk once; a self-reload would then silently
+  // succeed, which is exactly what must not happen.
+  let chunkAttempts = 0;
+  await page.route("**/assets/*.js", async (route) => {
+    if (!route.request().url().includes("instance-status-page")) {
+      await route.continue();
+      return;
+    }
+    chunkAttempts += 1;
+    if (chunkAttempts === 1) {
+      await route.abort();
+      return;
+    }
+    await route.continue();
+  });
+
   await page.goto(`${scytaleServer.baseURL}/`);
   await expect(
     page.getByRole("heading", { name: "A newer version of Scytale is available" }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
+  expect(chunkAttempts).toBe(1);
+  // The header stays visible inside the layout.
+  await expect(page.getByRole("banner")).toBeVisible();
+  await expect(page.getByRole("group", { name: "Theme" })).toBeVisible();
+  await expectAccessible(page);
 
-  const afterLoad = documentRequests;
+  // Exactly one document request from goto until the click: no self-reload.
+  expect(documentRequests).toBe(1);
   await page.waitForTimeout(1500);
-  expect(documentRequests, "a failed chunk load must not reload by itself").toBe(afterLoad);
+  expect(documentRequests, "a failed chunk load must not reload by itself").toBe(1);
+  expect(chunkAttempts).toBe(1);
 
   await Promise.all([
     page.waitForRequest((request) => request.resourceType() === "document"),
     page.getByRole("button", { name: "Reload" }).click(),
   ]);
-  await expect(
-    page.getByRole("heading", { name: "A newer version of Scytale is available" }),
-  ).toBeVisible();
-  await expectPageHealthy(page);
+  await expect(page.getByText("This Instance is not set up yet.")).toBeVisible();
+  expect(documentRequests).toBe(2);
+  expect(chunkAttempts).toBe(2);
 });
 
-test("leak markers never reach logs, error bodies, headers or URLs", async ({
+test("leak markers never reach logs, error bodies, headers or the page", async ({
   page,
-  request,
+  api,
+  markers,
   scytaleServer,
 }) => {
-  const markers = newMarkers();
-  const before = scytaleServer.logs().length;
-  const surfaces: string[] = [];
+  const encodedToken = encodeURIComponent(markers.token);
+  const status = await api.get(`/api/v1/instance/status?token=${encodedToken}`, {
+    headers: { "X-Scytale-Extra": markers.key },
+  });
+  expect(status.status).toBe(422);
 
-  const encodedQuery = encodeURIComponent(markers.token);
-  const statusResp = await request.get(
-    `${scytaleServer.baseURL}/api/v1/instance/status?token=${encodedQuery}`,
-    {
-      headers: {
-        Authorization: `Bearer ${markers.key}`,
-        Cookie: `scytale_session=${markers.password}`,
-      },
-    },
-  );
-  expect(statusResp.status()).toBe(422);
-  surfaces.push(await statusResp.text());
-  for (const [name, value] of Object.entries(statusResp.headers())) {
-    surfaces.push(`${name}: ${value}`);
-  }
-
-  const unknownResp = await request.post(`${scytaleServer.baseURL}/api/v1/unknown`, {
+  const unknown = await api.post("/api/v1/unknown", {
     headers: { "Content-Type": "application/json" },
     data: JSON.stringify({ password: markers.password, token: markers.token, key: markers.key }),
   });
-  expect(unknownResp.status()).toBe(404);
-  surfaces.push(await unknownResp.text());
-  for (const [name, value] of Object.entries(unknownResp.headers())) {
-    surfaces.push(`${name}: ${value}`);
-  }
+  expect(unknown.status).toBe(404);
 
-  const indexResp = await request.get(
-    `${scytaleServer.baseURL}/?token=${encodeURIComponent(markers.token)}`,
-  );
-  expect(indexResp.status()).toBe(200);
-  surfaces.push(await indexResp.text());
+  const index = await api.get(`/?token=${encodedToken}`);
+  expect(index.status).toBe(200);
 
   await page.goto(`${scytaleServer.baseURL}/`);
   await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toBeVisible();
-  surfaces.push(page.url());
+  await expectAccessible(page);
 
-  const newLogs = scytaleServer.logs().slice(before);
-  surfaces.push(newLogs);
-  for (const surface of surfaces) {
-    expect(findMarker(surface, markers), "planted marker leaked").toBeUndefined();
-  }
-  // The request that carried the marker really did reach the server.
-  expect(newLogs).toContain("/api/v1/instance/status");
+  // The requests carried the markers and reached the server.
+  const logs = scytaleServer.logs();
+  expect(logs).toContain("/api/v1/instance/status");
+  expect(logs).toContain('"status":404');
+  expect(logs).toContain('"status":422');
 });

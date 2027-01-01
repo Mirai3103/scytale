@@ -124,6 +124,9 @@ func TestMissingHashedAssetIsNotFoundNotIndex(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("GET missing asset status = %d, want 404", rec.Code)
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("missing asset Cache-Control = %q, want no-store", got)
+	}
 	if strings.Contains(rec.Body.String(), `id="root"`) {
 		t.Errorf("missing asset served index.html: %q", rec.Body.String())
 	}

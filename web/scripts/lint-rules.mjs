@@ -1,6 +1,7 @@
-// Custom lint rules for the web source tree. Biome handles formatting and
-// standard rules; these four rules encode Scytale-specific boundaries and
-// security constraints that Biome cannot express.
+// Custom lint rules for the web source tree. Biome enforces the direct cases
+// (noRestrictedGlobals for fetch and localStorage, noDangerouslySetInnerHtml);
+// these rules cover the bypasses Biome does not see and the feature boundaries
+// Biome cannot express.
 import fs from "node:fs";
 import path from "node:path";
 import { parseSync } from "oxc-parser";
@@ -16,6 +17,15 @@ export const RULES = [
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx"]);
 const STORAGE_HELPER = "lib/storage.ts";
 
+// Names that must never be referenced anywhere in production source. Matching
+// identifiers, string literals and static templates catches member access
+// through brackets, object keys, createElement configs, aliases and calls.
+const FORBIDDEN_NAMES = new Map([
+  ["fetch", "no-raw-fetch"],
+  ["localStorage", "local-storage-helper"],
+  ["dangerouslySetInnerHTML", "no-dangerously-set-inner-html"],
+]);
+
 function toPosix(filePath) {
   return filePath.split(path.sep).join("/");
 }
@@ -26,7 +36,7 @@ function listSourceFiles(rootDir) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name === "node_modules" || entry.name === "generated") {
+        if (entry.name === "node_modules") {
           continue;
         }
         visit(full);
@@ -39,12 +49,10 @@ function listSourceFiles(rootDir) {
   return files.sort();
 }
 
-function isTestFile(relativePath) {
-  return (
-    /\.test\.[tj]sx?$/.test(relativePath) ||
-    relativePath.startsWith("test/") ||
-    relativePath.includes("/test/")
-  );
+// Only the generated API client and the top-level test support directory are
+// exempt. A production file in a nested test/ or generated/ directory is linted.
+function isExempt(relativePath) {
+  return relativePath.startsWith("api/generated/") || relativePath.startsWith("test/");
 }
 
 function featureOf(relativePath) {
@@ -52,8 +60,21 @@ function featureOf(relativePath) {
   return match ? match[1] : undefined;
 }
 
-function literalString(node) {
-  return node && node.type === "Literal" && typeof node.value === "string" ? node.value : undefined;
+function staticString(node) {
+  if (!node) {
+    return undefined;
+  }
+  if (node.type === "Literal" && typeof node.value === "string") {
+    return node.value;
+  }
+  if (
+    node.type === "TemplateLiteral" &&
+    node.expressions.length === 0 &&
+    node.quasis.length === 1
+  ) {
+    return node.quasis[0].value.cooked ?? node.quasis[0].value.raw;
+  }
+  return undefined;
 }
 
 function walk(node, visit) {
@@ -77,23 +98,37 @@ function walk(node, visit) {
   }
 }
 
+// Map a module specifier to a path relative to src/. Relative, "/src/..." and
+// the "@/..." alias all resolve here; bare package specifiers return undefined.
+function resolveSpecifier(relativePath, specifier) {
+  if (specifier.startsWith(".")) {
+    return path.posix.normalize(path.posix.join(path.posix.dirname(relativePath), specifier));
+  }
+  if (specifier.startsWith("/src/")) {
+    return path.posix.normalize(specifier.slice("/src/".length));
+  }
+  if (specifier.startsWith("@/")) {
+    return path.posix.normalize(specifier.slice(2));
+  }
+  return undefined;
+}
+
 function checkFeatureBoundary(relativePath, specifier) {
   const feature = featureOf(relativePath);
-  if (!feature || !specifier.startsWith(".")) {
+  const resolved = resolveSpecifier(relativePath, specifier);
+  if (!feature || !resolved) {
     return undefined;
   }
-  const resolved = path.posix.normalize(
-    path.posix.join(path.posix.dirname(relativePath), specifier),
-  );
-  const target = /(?:^|\/)features\/([^/]+)(?:\/|$)/.exec(resolved);
+  const target = /^features\/([^/]+)(?:\/|$)/.exec(resolved);
   if (target && target[1] !== feature) {
     return `imports ${specifier}, which crosses from feature ${feature} into feature ${target[1]}`;
   }
   return undefined;
 }
 
-function importSources(program) {
-  const specifiers = [];
+function importSpecifiers(program) {
+  const staticSpecifiers = [];
+  const dynamicExpressions = [];
   walk(program, (node) => {
     if (
       (node.type === "ImportDeclaration" ||
@@ -101,24 +136,21 @@ function importSources(program) {
         node.type === "ExportAllDeclaration") &&
       node.source
     ) {
-      const value = literalString(node.source);
+      const value = staticString(node.source);
       if (value !== undefined) {
-        specifiers.push(value);
+        staticSpecifiers.push(value);
       }
     } else if (node.type === "ImportExpression") {
-      const value = literalString(node.source);
-      if (value !== undefined) {
-        specifiers.push(value);
-      }
+      dynamicExpressions.push(node);
     }
   });
-  return specifiers;
+  return { staticSpecifiers, dynamicExpressions };
 }
 
 /** Lint one parsed source file. Returns diagnostics for every rule that rejects it. */
 export function lintFile(rootDir, filePath) {
   const relativePath = toPosix(path.relative(rootDir, filePath));
-  if (isTestFile(relativePath)) {
+  if (isExempt(relativePath)) {
     return [];
   }
   const source = fs.readFileSync(filePath, "utf8");
@@ -135,7 +167,22 @@ export function lintFile(rootDir, filePath) {
   const diagnostics = [];
   const report = (rule, message) => diagnostics.push({ rule, file: relativePath, message });
 
-  for (const specifier of importSources(parsed.program)) {
+  const { staticSpecifiers, dynamicExpressions } = importSpecifiers(parsed.program);
+  for (const specifier of staticSpecifiers) {
+    const boundary = checkFeatureBoundary(relativePath, specifier);
+    if (boundary) {
+      report("feature-boundaries", boundary);
+    }
+  }
+  for (const expression of dynamicExpressions) {
+    const specifier = staticString(expression.source);
+    if (specifier === undefined) {
+      report(
+        "feature-boundaries",
+        "dynamic import() must use a string literal so its target can be checked",
+      );
+      continue;
+    }
     const boundary = checkFeatureBoundary(relativePath, specifier);
     if (boundary) {
       report("feature-boundaries", boundary);
@@ -143,27 +190,32 @@ export function lintFile(rootDir, filePath) {
   }
 
   walk(parsed.program, (node) => {
-    if (node.type === "JSXAttribute" && node.name?.type === "JSXIdentifier") {
-      if (node.name.name === "dangerouslySetInnerHTML") {
-        report("no-dangerously-set-inner-html", "dangerouslySetInnerHTML is not allowed");
-      }
+    const name =
+      node.type === "Identifier" || node.type === "JSXIdentifier"
+        ? node.name
+        : node.type === "Literal"
+          ? typeof node.value === "string"
+            ? node.value
+            : undefined
+          : node.type === "TemplateLiteral"
+            ? staticString(node)
+            : undefined;
+    if (name === undefined) {
+      return;
     }
-    if (node.type === "Identifier" && node.name === "localStorage") {
-      if (relativePath !== STORAGE_HELPER) {
-        report("local-storage-helper", `localStorage is only allowed in ${STORAGE_HELPER}`);
-      }
+    const rule = FORBIDDEN_NAMES.get(name);
+    if (!rule) {
+      return;
     }
-    if (node.type === "CallExpression") {
-      const callee = node.callee;
-      const isFetch =
-        (callee?.type === "Identifier" && callee.name === "fetch") ||
-        (callee?.type === "MemberExpression" &&
-          !callee.computed &&
-          callee.property?.type === "Identifier" &&
-          callee.property.name === "fetch");
-      if (isFetch) {
-        report("no-raw-fetch", "use the generated API client instead of fetch");
-      }
+    if (rule === "local-storage-helper" && relativePath === STORAGE_HELPER) {
+      return;
+    }
+    if (rule === "no-raw-fetch") {
+      report(rule, "use the generated API client instead of fetch");
+    } else if (rule === "local-storage-helper") {
+      report(rule, `localStorage is only allowed in ${STORAGE_HELPER}`);
+    } else {
+      report(rule, "dangerouslySetInnerHTML is not allowed");
     }
   });
 

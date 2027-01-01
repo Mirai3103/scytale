@@ -34,17 +34,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          package_json_file: web/package.json
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26.13.1"
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
-        with:
-          version: 3.55.0
+      - uses: ./.github/actions/setup-web
       - run: task generator-tools
       - run: task web-install
       - run: task generated-check
@@ -90,17 +80,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          package_json_file: web/package.json
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26.13.1"
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
-        with:
-          version: 3.55.0
+      - uses: ./.github/actions/setup-web
       - run: task web-install
       - run: task web-check
 
@@ -130,19 +110,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          package_json_file: web/package.json
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26.13.1"
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
-        with:
-          version: 3.55.0
+      - uses: ./.github/actions/setup-web
       - run: task web-install
-      - run: pnpm --dir web exec playwright install --with-deps chromium
+      - run: task web-e2e-install -- --with-deps
       - run: task e2e
 
   secrets-scan:

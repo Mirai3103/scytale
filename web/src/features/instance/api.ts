@@ -1,20 +1,19 @@
-import { queryOptions, useQuery } from "@tanstack/react-query";
-import { type ApiRequestError, fetchInstanceStatus } from "../../api/client";
+import { useQuery } from "@tanstack/react-query";
+import { getInstanceStatusOptions } from "@/api/generated/@tanstack/react-query.gen";
 
-export const instanceStatusQueryKey = ["instance", "status"] as const;
-
-export function instanceStatusQueryOptions() {
-  return queryOptions({
-    queryKey: instanceStatusQueryKey,
-    queryFn: fetchInstanceStatus,
-  });
-}
-
+/** Read the Instance status through the generated TanStack Query options. */
 export function useInstanceStatus() {
-  return useQuery(instanceStatusQueryOptions());
+  return useQuery(getInstanceStatusOptions());
 }
 
+/**
+ * The generated query throws the RFC 9457 problem object directly. A network
+ * failure throws something else, so read the request ID only when present.
+ */
 export function requestIdOf(error: unknown): string | undefined {
-  const problem = (error as ApiRequestError | undefined)?.problem;
-  return problem?.request_id ? problem.request_id : undefined;
+  if (typeof error !== "object" || error === null || !("request_id" in error)) {
+    return undefined;
+  }
+  const { request_id: requestId } = error;
+  return typeof requestId === "string" && requestId.length > 0 ? requestId : undefined;
 }

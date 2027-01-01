@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { seedStoredValue, storedValueCount } from "../test/browser-storage";
 import {
   clearPreference,
   getLastOrganizationId,
@@ -31,13 +32,13 @@ describe("storage helper", () => {
     expect(getThemePreference()).toBe("dark");
     expect(getSidebarState()).toBe("collapsed");
     expect(getLastOrganizationId()).toBe("11111111-1111-1111-1111-111111111111");
-    expect(window.localStorage.length).toBe(3);
+    expect(storedValueCount()).toBe(3);
   });
 
   it("ignores invalid stored values and falls back to the default", () => {
-    window.localStorage.setItem(STORAGE_KEYS.theme, "neon");
-    window.localStorage.setItem(STORAGE_KEYS.sidebar, "sideways");
-    window.localStorage.setItem(STORAGE_KEYS.lastOrganizationId, "");
+    seedStoredValue(STORAGE_KEYS.theme, "neon");
+    seedStoredValue(STORAGE_KEYS.sidebar, "sideways");
+    seedStoredValue(STORAGE_KEYS.lastOrganizationId, "");
 
     expect(getThemePreference()).toBe("system");
     expect(getSidebarState()).toBe("expanded");
@@ -48,5 +49,21 @@ describe("storage helper", () => {
     writePreference("theme", "light");
     clearPreference("theme");
     expect(readPreference("theme")).toBe("system");
+  });
+
+  it("keeps a preference in memory when storage rejects reads and writes", () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage denied");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage denied");
+    });
+
+    expect(getThemePreference()).toBe("system");
+    setThemePreference("light");
+    expect(getThemePreference()).toBe("light");
+
+    clearPreference("theme");
+    expect(getThemePreference()).toBe("system");
   });
 });

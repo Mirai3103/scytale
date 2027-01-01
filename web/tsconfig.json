@@ -15,6 +15,9 @@
     "skipLibCheck": true,
     "noEmit": true,
     "allowImportingTsExtensions": false,
+    "paths": {
+      "@/*": ["./src/*"]
+    },
     "types": ["vite/client", "node"]
   },
   "include": [

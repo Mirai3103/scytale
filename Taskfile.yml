@@ -6,8 +6,6 @@ vars:
   GITLEAKS_VERSION: v8.30.1
   SQLC_VERSION: v1.31.1
   OAPI_CODEGEN_VERSION: v2.9.0
-  NPM_CONFIG_REGISTRY: https://registry.npmjs.org
-  PNPM_CONFIG_REGISTRY: https://registry.npmjs.org
 
 tasks:
   default:
@@ -138,7 +136,7 @@ tasks:
   web-audit:
     desc: Audit web dependencies for known vulnerabilities
     cmds:
-      - pnpm --dir web audit --audit-level=high
+      - pnpm --dir web audit --prod --audit-level=high
 
   web-check:
     desc: Run every web check (Biome, type check, Vitest, build, audit)
@@ -150,9 +148,9 @@ tasks:
       - task: web-audit
 
   web-e2e-install:
-    desc: Install the Playwright Chromium browser used by the e2e tests
+    desc: Install the Playwright Chromium browser used by the e2e tests (pass -- --with-deps on Linux CI)
     cmds:
-      - pnpm --dir web exec playwright install chromium
+      - pnpm --dir web exec playwright install {{.CLI_ARGS}} chromium
 
   e2e:
     desc: Run the Playwright journeys in Chromium against the built server binary

@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
-import { getThemePreference, type ThemePreference } from "../lib/storage";
-import { chooseTheme } from "../lib/theme";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { getThemePreference, type ThemePreference } from "@/lib/storage";
+import { chooseTheme } from "@/lib/theme";
 
 const OPTIONS: { value: ThemePreference; label: string }[] = [
   { value: "system", label: "System" },
@@ -8,32 +9,41 @@ const OPTIONS: { value: ThemePreference; label: string }[] = [
   { value: "dark", label: "Dark" },
 ];
 
+function isThemePreference(value: string): value is ThemePreference {
+  return value === "system" || value === "light" || value === "dark";
+}
+
 /** Switches between the system theme, light and dark. The stored value is the preference. */
 export function ThemeToggle() {
-  const selectId = useId();
+  const labelId = useId();
   const [preference, setPreference] = useState<ThemePreference>(() => getThemePreference());
 
-  function handleChange(value: string) {
-    if (value === "system" || value === "light" || value === "dark") {
-      setPreference(value);
-      chooseTheme(value);
+  function handleValueChange(values: string[]) {
+    const next = values[0];
+    if (next !== undefined && isThemePreference(next)) {
+      setPreference(next);
+      chooseTheme(next);
     }
   }
 
   return (
-    <div className="theme-toggle">
-      <label htmlFor={selectId}>Theme</label>
-      <select
-        id={selectId}
-        value={preference}
-        onChange={(event) => handleChange(event.target.value)}
+    <div className="flex items-center gap-2">
+      <span id={labelId} className="text-sm text-muted-foreground">
+        Theme
+      </span>
+      <ToggleGroup
+        aria-labelledby={labelId}
+        value={[preference]}
+        onValueChange={handleValueChange}
+        variant="outline"
+        size="sm"
       >
         {OPTIONS.map((option) => (
-          <option key={option.value} value={option.value}>
+          <ToggleGroupItem key={option.value} value={option.value} className="text-foreground">
             {option.label}
-          </option>
+          </ToggleGroupItem>
         ))}
-      </select>
+      </ToggleGroup>
     </div>
   );
 }

@@ -31,49 +31,63 @@ const PARSERS: { [K in StorageKey]: (raw: string) => StorageValues[K] | undefine
   lastOrganizationId: (raw) => (raw.length > 0 && raw.length <= 128 ? raw : undefined),
 };
 
+// When localStorage is unavailable (privacy mode, disabled cookies, quota), a
+// preference still applies for the current page load. Only values that could
+// not be persisted live here, and they are read before storage so a chosen
+// theme cannot flip back to the system theme on the next system change.
+const memory = new Map<StorageKey, string>();
+
 function storage(): Storage | undefined {
   try {
     return window.localStorage;
   } catch {
-    // Storage can be unavailable (privacy mode, disabled cookies). Preferences
-    // then apply only for the current page load.
     return undefined;
   }
 }
 
-/** Read one allowed preference, falling back to its default when missing or invalid. */
-export function readPreference<K extends StorageKey>(key: K): StorageValues[K] {
-  const store = storage();
-  if (!store) {
-    return DEFAULTS[key];
-  }
-  let raw: string | null;
-  try {
-    raw = store.getItem(STORAGE_KEYS[key]);
-  } catch {
-    return DEFAULTS[key];
-  }
+function decode<K extends StorageKey>(key: K, raw: string | null): StorageValues[K] {
   if (raw === null) {
     return DEFAULTS[key];
   }
   return PARSERS[key](raw) ?? DEFAULTS[key];
 }
 
-/** Write one allowed preference. */
+/** Read one allowed preference, falling back to its default when missing or invalid. */
+export function readPreference<K extends StorageKey>(key: K): StorageValues[K] {
+  const cached = memory.get(key);
+  if (cached !== undefined) {
+    return decode(key, cached);
+  }
+  const store = storage();
+  if (!store) {
+    return DEFAULTS[key];
+  }
+  try {
+    return decode(key, store.getItem(STORAGE_KEYS[key]));
+  } catch {
+    return DEFAULTS[key];
+  }
+}
+
+/** Write one allowed preference. The value stays in memory if storage rejects it. */
 export function writePreference<K extends StorageKey>(key: K, value: StorageValues[K]): void {
   const store = storage();
   if (!store) {
+    memory.set(key, value);
     return;
   }
   try {
     store.setItem(STORAGE_KEYS[key], value);
+    memory.delete(key);
   } catch {
     // Quota or privacy errors leave the preference in memory only.
+    memory.set(key, value);
   }
 }
 
 /** Remove one allowed preference so its default applies again. */
 export function clearPreference(key: StorageKey): void {
+  memory.delete(key);
   const store = storage();
   if (!store) {
     return;

@@ -106,6 +106,9 @@ func (u *UI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (u *UI) serveFile(w http.ResponseWriter, r *http.Request, name, cacheControl string) {
 	data, err := fs.ReadFile(u.files, name)
 	if err != nil {
+		// A missing asset must never be cached, including a stale chunk after a
+		// deployment.
+		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 		return
 	}

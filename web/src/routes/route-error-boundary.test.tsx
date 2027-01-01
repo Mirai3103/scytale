@@ -1,14 +1,13 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
   createRootRoute,
   createRoute,
   createRouter,
-  lazyRouteComponent,
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
 import { fireEvent, render, screen } from "@testing-library/react";
+import { lazy, Suspense } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { reloadPage } from "../lib/reload";
 import { RouteErrorBoundary } from "./route-error-boundary";
@@ -20,8 +19,29 @@ afterEach(() => {
   vi.mocked(reloadPage).mockClear();
 });
 
-function queryClient() {
-  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const BrokenPage = lazy(async () => {
+  throw new Error("Failed to fetch dynamically imported module: /assets/x.js");
+});
+
+function BrokenRoute() {
+  return (
+    <Suspense fallback={<div role="status">Loading page</div>}>
+      <BrokenPage />
+    </Suspense>
+  );
+}
+
+function Layout() {
+  return (
+    <div>
+      <header>
+        <span>Scytale</span>
+      </header>
+      <main>
+        <Outlet />
+      </main>
+    </div>
+  );
 }
 
 describe("RouteErrorBoundary", () => {
@@ -50,35 +70,30 @@ describe("RouteErrorBoundary", () => {
     expect(reloadPage).not.toHaveBeenCalled();
   });
 
-  it("shows the reload panel when a lazy route chunk fails to load", async () => {
+  it("shows the reload panel inside the layout when a lazy route chunk fails", async () => {
     const rootRoute = createRootRoute({
-      component: () => <Outlet />,
+      component: Layout,
       errorComponent: RouteErrorBoundary,
     });
     const brokenRoute = createRoute({
       getParentRoute: () => rootRoute,
       path: "/",
-      component: lazyRouteComponent(
-        () =>
-          Promise.reject(new Error("Failed to fetch dynamically imported module: /assets/x.js")),
-        "Missing",
-      ),
+      component: BrokenRoute,
+      errorComponent: RouteErrorBoundary,
     });
     const router = createRouter({
       routeTree: rootRoute.addChildren([brokenRoute]),
       history: createMemoryHistory({ initialEntries: ["/"] }),
     });
 
-    render(
-      <QueryClientProvider client={queryClient()}>
-        <RouterProvider router={router} />
-      </QueryClientProvider>,
-    );
+    render(<RouterProvider router={router} />);
 
     expect(
       await screen.findByRole("heading", { name: "A newer version of Scytale is available" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+    // The header stays: the error renders inside the page's <main>, not over it.
+    expect(screen.getByRole("banner")).toHaveTextContent("Scytale");
     expect(reloadPage).not.toHaveBeenCalled();
   });
 });

@@ -232,11 +232,7 @@ func (a *API) withRequestObservability(next http.Handler) http.Handler {
 // endpoints. API responses must never be cached; the UI sets its own cache
 // headers for index.html and hashed assets.
 func isNoStorePath(requestPath string) bool {
-	switch requestPath {
-	case "/api", "/livez", "/readyz":
-		return true
-	}
-	return strings.HasPrefix(requestPath, "/api/")
+	return isAPIPath(requestPath) || requestPath == "/livez" || requestPath == "/readyz"
 }
 
 // isAPIPath reports whether requestPath belongs to the API namespace.

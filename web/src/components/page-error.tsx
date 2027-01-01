@@ -1,4 +1,6 @@
 import { useId } from "react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 
 type PageErrorProps = {
   title: string;
@@ -12,19 +14,27 @@ type PageErrorProps = {
 export function PageError({ title, message, actionLabel, onAction, requestId }: PageErrorProps) {
   const headingId = useId();
   return (
-    <section className="panel" role="alert" aria-labelledby={headingId}>
-      <h2 id={headingId} className="panel-title">
-        {title}
-      </h2>
-      <p className="panel-message">{message}</p>
-      {requestId ? (
-        <p className="panel-request-id">
-          Request ID: <code>{requestId}</code>
-        </p>
-      ) : null}
-      <button type="button" className="button" onClick={onAction}>
-        {actionLabel}
-      </button>
-    </section>
+    <Alert
+      variant="destructive"
+      aria-labelledby={headingId}
+      className="flex max-w-xl flex-col items-stretch gap-3 p-4"
+    >
+      <AlertTitle id={headingId}>
+        <h2>{title}</h2>
+      </AlertTitle>
+      <AlertDescription>
+        <p>{message}</p>
+        {requestId ? (
+          <p>
+            Request ID: <code className="font-mono">{requestId}</code>
+          </p>
+        ) : null}
+      </AlertDescription>
+      <div>
+        <Button type="button" onClick={onAction}>
+          {actionLabel}
+        </Button>
+      </div>
+    </Alert>
   );
 }

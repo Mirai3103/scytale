@@ -4,28 +4,33 @@ import { describe, expect, it } from "vitest";
 import { getThemePreference, setThemePreference } from "../lib/storage";
 import { ThemeToggle } from "./theme-toggle";
 
+function themeGroup() {
+  return screen.getByRole("group", { name: "Theme" });
+}
+
 describe("ThemeToggle", () => {
   it("starts on the system preference and switches to dark and light", async () => {
     const user = userEvent.setup();
     render(<ThemeToggle />);
 
-    const select = screen.getByLabelText("Theme");
-    expect(select).toHaveValue("system");
+    expect(themeGroup().querySelector('[aria-pressed="true"]')).toHaveTextContent("System");
 
-    await user.selectOptions(select, "dark");
-    expect(select).toHaveValue("dark");
+    await user.click(screen.getByRole("button", { name: "Dark" }));
+    expect(screen.getByRole("button", { name: "Dark" })).toHaveAttribute("aria-pressed", "true");
     expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement).toHaveClass("dark");
     expect(getThemePreference()).toBe("dark");
 
-    await user.selectOptions(select, "light");
-    expect(select).toHaveValue("light");
+    await user.click(screen.getByRole("button", { name: "Light" }));
+    expect(screen.getByRole("button", { name: "Light" })).toHaveAttribute("aria-pressed", "true");
     expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.documentElement).not.toHaveClass("dark");
     expect(getThemePreference()).toBe("light");
   });
 
   it("shows the stored preference on load", () => {
     setThemePreference("dark");
     render(<ThemeToggle />);
-    expect(screen.getByLabelText("Theme")).toHaveValue("dark");
+    expect(screen.getByRole("button", { name: "Dark" })).toHaveAttribute("aria-pressed", "true");
   });
 });
