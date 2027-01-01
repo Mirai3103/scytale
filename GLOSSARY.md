@@ -42,6 +42,10 @@ _Avoid_: Import Link, Folder Link
 An interpolation expression inside a Secret's value that resolves to another Secret's value when read.
 _Avoid_: Secret Variable, Interpolation Link
 
+**Resolved Secret**:
+A Secret as delivered to a Principal at a Folder after Secret Imports, Secret References, and any requested Personal Overrides have been applied.
+_Avoid_: Expanded Secret, Effective Secret, Computed Secret
+
 **Personal Override**:
 A User-owned value override bound to an existing Secret and visible only to that User.
 _Avoid_: Personal Secret, User Secret
