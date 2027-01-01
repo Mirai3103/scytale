@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -12,26 +13,41 @@ import (
 	"testing"
 
 	"github.com/Mirai3103/scytale/internal/httpapi"
+	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/logging"
+	"github.com/Mirai3103/scytale/internal/testleak"
 )
+
+type staticInstanceState struct {
+	initialized bool
+	err         error
+}
+
+func (s staticInstanceState) Initialized(context.Context) (bool, error) {
+	return s.initialized, s.err
+}
+
+func discardLogger() *slog.Logger {
+	return logging.New(io.Discard, slog.LevelError)
+}
 
 func TestHealthEndpointsRevealNoDetailAndFollowReadiness(t *testing.T) {
 	checkErr := errors.New("database unavailable: secret detail")
 	health := httpapi.NewHealth(func(context.Context) error { return checkErr })
-	handler := httpapi.NewHandler(logging.New(&bytes.Buffer{}, slog.LevelError), health)
+	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
 
-	assertResponse(t, handler, "/livez", http.StatusOK)
-	assertResponse(t, handler, "/readyz", http.StatusServiceUnavailable)
+	assertResponse(t, api, "/livez", http.StatusOK)
+	assertResponse(t, api, "/readyz", http.StatusServiceUnavailable)
 
 	health.MarkReady()
-	assertResponse(t, handler, "/readyz", http.StatusServiceUnavailable)
+	assertResponse(t, api, "/readyz", http.StatusServiceUnavailable)
 
 	checkErr = nil
-	assertResponse(t, handler, "/readyz", http.StatusOK)
+	assertResponse(t, api, "/readyz", http.StatusOK)
 
 	health.BeginShutdown()
-	assertResponse(t, handler, "/readyz", http.StatusServiceUnavailable)
-	assertResponse(t, handler, "/livez", http.StatusOK)
+	assertResponse(t, api, "/readyz", http.StatusServiceUnavailable)
+	assertResponse(t, api, "/livez", http.StatusOK)
 }
 
 func TestReadyzStopsCallingCheckAfterShutdownBegins(t *testing.T) {
@@ -41,11 +57,11 @@ func TestReadyzStopsCallingCheckAfterShutdownBegins(t *testing.T) {
 		return nil
 	})
 	health.MarkReady()
-	handler := httpapi.NewHandler(logging.New(&bytes.Buffer{}, slog.LevelError), health)
+	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
 
-	assertResponse(t, handler, "/readyz", http.StatusOK)
+	assertResponse(t, api, "/readyz", http.StatusOK)
 	health.BeginShutdown()
-	assertResponse(t, handler, "/readyz", http.StatusServiceUnavailable)
+	assertResponse(t, api, "/readyz", http.StatusServiceUnavailable)
 	if calls != 1 {
 		t.Errorf("check calls = %d, want 1 (shutdown must short-circuit readiness)", calls)
 	}
@@ -58,8 +74,8 @@ func TestReadyzPassesBoundedContextToCheck(t *testing.T) {
 		return nil
 	})
 	health.MarkReady()
-	handler := httpapi.NewHandler(logging.New(&bytes.Buffer{}, slog.LevelError), health)
-	assertResponse(t, handler, "/readyz", http.StatusOK)
+	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	assertResponse(t, api, "/readyz", http.StatusOK)
 	if !hasDeadline {
 		t.Error("readiness check context had no deadline")
 	}
@@ -71,10 +87,14 @@ func TestReadyzLogsFailureCauseButResponseBodyStaysEmpty(t *testing.T) {
 		return errors.New("database unavailable: backend detail")
 	})
 	health.MarkReady()
-	handler := httpapi.NewHandler(logging.New(&buf, slog.LevelWarn), health)
+	api := httpapi.New(httpapi.Options{
+		Logger:   logging.New(&buf, slog.LevelWarn),
+		Health:   health,
+		Instance: staticInstanceState{},
+	})
 
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
@@ -100,19 +120,15 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.New(&buf, slog.LevelInfo)
 	health := httpapi.NewHealth(func(context.Context) error { return nil })
-	handler := httpapi.NewHandler(logger, health)
+	api := httpapi.New(httpapi.Options{Logger: logger, Health: health, Instance: staticInstanceState{}})
 
-	const (
-		querySecret  = "QUERY-SECRET-VALUE"
-		bodySecret   = "BODY-SECRET-VALUE"
-		authSecret   = "AUTH-SECRET-VALUE" //nolint:gosec // test marker, not a real credential
-		cookieSecret = "COOKIE-SECRET-VALUE"
-	)
-	req := httptest.NewRequest(http.MethodGet, "/livez?token="+querySecret, strings.NewReader(bodySecret))
-	req.Header.Set("Authorization", "Bearer "+authSecret)
-	req.Header.Set("Cookie", "session="+cookieSecret)
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	req := httptest.NewRequest(http.MethodGet, "/livez?token="+markers.Token, strings.NewReader(markers.Password))
+	req.Header.Set("Authorization", "Bearer "+markers.Key)
+	req.Header.Set("Cookie", "session="+markers.Password)
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	api.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -129,9 +145,10 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 	}
 
 	output := buf.String()
-	for _, secret := range []string{querySecret, bodySecret, authSecret, cookieSecret, "token=", "?"} {
-		if strings.Contains(output, secret) {
-			t.Errorf("log output contains %q: %s", secret, output)
+	checker.Check(t, "log output", output)
+	for _, fragment := range []string{"token=", "?"} {
+		if strings.Contains(output, fragment) {
+			t.Errorf("log output contains %q: %s", fragment, output)
 		}
 	}
 	lines := strings.Split(strings.TrimSpace(output), "\n")
@@ -154,13 +171,11 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 }
 
 func TestRequestIDIsUniquePerRequest(t *testing.T) {
-	var buf bytes.Buffer
-	health := httpapi.NewHealth(func(context.Context) error { return nil })
-	handler := httpapi.NewHandler(logging.New(&buf, slog.LevelInfo), health)
+	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Instance: staticInstanceState{}})
 	seen := make(map[string]struct{})
 	for range 3 {
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
+		api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/livez", nil))
 		id := rec.Header().Get("X-Request-Id")
 		if id == "" {
 			t.Fatal("missing request ID")
@@ -169,6 +184,109 @@ func TestRequestIDIsUniquePerRequest(t *testing.T) {
 			t.Fatalf("duplicate request ID %q", id)
 		}
 		seen[id] = struct{}{}
+	}
+}
+
+func TestInstanceStatusReturnsOnlyInitializedAndBootstrapTokenRequired(t *testing.T) {
+	tests := []struct {
+		name          string
+		initialized   bool
+		bootstrapNeed bool
+	}{
+		{"fresh loopback", false, false},
+		{"fresh remote", false, true},
+		{"claimed loopback", true, false},
+		{"claimed remote", true, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			api := httpapi.New(httpapi.Options{
+				Logger:                 discardLogger(),
+				Instance:               staticInstanceState{initialized: tc.initialized},
+				BootstrapTokenRequired: tc.bootstrapNeed,
+			})
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/instance/status", nil))
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+			if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+			if rec.Header().Get("X-Request-Id") == "" {
+				t.Error("missing X-Request-Id header")
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("response is not JSON: %v (%s)", err, rec.Body.String())
+			}
+			if len(body) != 2 {
+				t.Fatalf("response keys = %v, want only initialized and bootstrap_token_required", body)
+			}
+			if body["initialized"] != tc.initialized {
+				t.Errorf("initialized = %v, want %v", body["initialized"], tc.initialized)
+			}
+			if body["bootstrap_token_required"] != tc.bootstrapNeed {
+				t.Errorf("bootstrap_token_required = %v, want %v", body["bootstrap_token_required"], tc.bootstrapNeed)
+			}
+		})
+	}
+}
+
+func TestInstanceStatusMapsTypedDomainErrorTo503(t *testing.T) {
+	api := httpapi.New(httpapi.Options{
+		Logger:   discardLogger(),
+		Instance: staticInstanceState{err: identity.ErrInstanceStateMissing},
+	})
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/instance/status", nil))
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (%s)", rec.Code, rec.Body.String())
+	}
+	problem := decodeProblem(t, rec)
+	if problem.Code != httpapi.CodeServiceUnavailable {
+		t.Errorf("code = %q, want %q", problem.Code, httpapi.CodeServiceUnavailable)
+	}
+	if problem.Status != http.StatusServiceUnavailable {
+		t.Errorf("problem status = %d, want 503", problem.Status)
+	}
+	if problem.RequestID != rec.Header().Get("X-Request-Id") {
+		t.Errorf("request_id = %q, want %q", problem.RequestID, rec.Header().Get("X-Request-Id"))
+	}
+	if strings.Contains(rec.Body.String(), "instance state is missing") {
+		t.Errorf("response leaks the domain error text: %s", rec.Body.String())
+	}
+}
+
+func TestUnmappedOperationErrorIsLoggedButNotReturned(t *testing.T) {
+	var logs bytes.Buffer
+	api := httpapi.New(httpapi.Options{
+		Logger:   logging.New(&logs, slog.LevelError),
+		Instance: staticInstanceState{err: errors.New("database exploded: secret backend detail")},
+	})
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/instance/status", nil))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (%s)", rec.Code, rec.Body.String())
+	}
+	problem := decodeProblem(t, rec)
+	if problem.Code != httpapi.CodeInternal {
+		t.Errorf("code = %q, want %q", problem.Code, httpapi.CodeInternal)
+	}
+	if strings.Contains(rec.Body.String(), "secret backend detail") {
+		t.Errorf("response leaks the internal error: %s", rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "secret backend detail") {
+		t.Errorf("logs = %q, want the internal error cause", logs.String())
+	}
+	if !strings.Contains(logs.String(), rec.Header().Get("X-Request-Id")) {
+		t.Errorf("logs = %q, want the request ID", logs.String())
 	}
 }
 
@@ -182,4 +300,22 @@ func assertResponse(t *testing.T, handler http.Handler, path string, wantStatus 
 	if rec.Body.Len() != 0 {
 		t.Errorf("GET %s body = %q, want no detail", path, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET %s Cache-Control = %q, want no-store", path, got)
+	}
+}
+
+func decodeProblem(t *testing.T, rec *httptest.ResponseRecorder) httpapi.Problem {
+	t.Helper()
+	if got := rec.Header().Get("Content-Type"); got != "application/problem+json" {
+		t.Errorf("Content-Type = %q, want application/problem+json", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	var problem httpapi.Problem
+	if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+		t.Fatalf("error body is not a problem document: %v (%s)", err, rec.Body.String())
+	}
+	return problem
 }

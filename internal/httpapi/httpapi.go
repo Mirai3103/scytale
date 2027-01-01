@@ -11,11 +11,16 @@ import (
 	"net/http"
 	"sync/atomic"
 	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
 )
 
 const (
 	requestIDHeader  = "X-Request-Id"
 	readyCheckBudget = 2 * time.Second
+	apiTitle         = "Scytale API"
+	apiVersion       = "v1"
 )
 
 // Health tracks startup, shutdown and the live dependency check behind
@@ -59,29 +64,66 @@ func (h *Health) Ready(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// NewHandler returns the public HTTP handler for the server.
-func NewHandler(logger *slog.Logger, health *Health) http.Handler {
+// InstanceState reports whether the stored Instance has been claimed.
+type InstanceState interface {
+	Initialized(ctx context.Context) (bool, error)
+}
+
+// Options configures the public HTTP API.
+type Options struct {
+	// Logger receives request logs and internal error logs. Nil disables logging.
+	Logger *slog.Logger
+
+	// Health answers /livez and /readyz. Nil creates a health state that is
+	// never ready.
+	Health *Health
+
+	// Instance answers the stored Instance state for /api/v1/instance/status.
+	// It is required.
+	Instance InstanceState
+
+	// BootstrapTokenRequired reports whether browser setup requires a
+	// bootstrap token under the current configuration.
+	BootstrapTokenRequired bool
+}
+
+// API is the complete HTTP surface: health endpoints, versioned operations and
+// the generated OpenAPI specification.
+type API struct {
+	huma       huma.API
+	handler    http.Handler
+	logger     *slog.Logger
+	operations []OperationInfo
+}
+
+// New builds the API and registers every operation.
+func New(opts Options) *API {
+	if opts.Instance == nil {
+		panic("httpapi: Options.Instance is required")
+	}
+	if opts.Health == nil {
+		opts.Health = NewHealth(nil)
+	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), readyCheckBudget)
-		defer cancel()
-		ready, err := health.Ready(ctx)
-		if err != nil && logger != nil {
-			logger.Warn("readiness check failed",
-				slog.String("request_id", requestIDFromContext(r.Context())),
-				slog.String("error", err.Error()),
-			)
-		}
-		if ready {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		w.WriteHeader(http.StatusServiceUnavailable)
-	})
-	return withRequestObservability(logger, mux)
+	api := &API{
+		huma:   humago.New(mux, apiConfig()),
+		logger: opts.Logger,
+	}
+	mux.HandleFunc("/", api.fallback)
+	registerHealth(api, opts.Health)
+	registerInstanceStatus(api, opts.Instance, opts.BootstrapTokenRequired)
+	api.handler = withRequestObservability(opts.Logger, mux)
+	return api
+}
+
+// ServeHTTP implements http.Handler.
+func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.handler.ServeHTTP(w, r)
+}
+
+// OpenAPI returns the generated OpenAPI document.
+func (a *API) OpenAPI() *huma.OpenAPI {
+	return a.huma.OpenAPI()
 }
 
 type requestIDKey struct{}

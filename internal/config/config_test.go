@@ -2,7 +2,9 @@ package config_test
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/config"
+	"github.com/Mirai3103/scytale/internal/redact"
+	"github.com/Mirai3103/scytale/internal/testleak"
 )
 
 const (
@@ -46,8 +50,8 @@ func TestParseDefaults(t *testing.T) {
 	if len(warnings) != 0 {
 		t.Fatalf("Parse() warnings = %v, want none", warnings)
 	}
-	if cfg.DatabaseURL != baseDB {
-		t.Errorf("DatabaseURL = %q, want base URL", cfg.DatabaseURL)
+	if cfg.DatabaseURL.Reveal() != baseDB {
+		t.Errorf("DatabaseURL = %q, want base URL", cfg.DatabaseURL.Reveal())
 	}
 	if cfg.PublicURL == nil || cfg.PublicURL.String() != basePublic {
 		t.Errorf("PublicURL = %v, want %s", cfg.PublicURL, basePublic)
@@ -73,7 +77,7 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.WebSessionMaxTTL != 30*24*time.Hour {
 		t.Errorf("WebSessionMaxTTL = %v, want 720h", cfg.WebSessionMaxTTL)
 	}
-	if cfg.BootstrapToken != "" {
+	if !cfg.BootstrapToken.IsEmpty() {
 		t.Errorf("optional values unexpectedly set: %+v", cfg)
 	}
 }
@@ -180,11 +184,11 @@ func TestParseFileVariants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
-	if cfg.DatabaseURL != baseDB {
-		t.Errorf("DatabaseURL = %q, want value from file with trailing newline trimmed", cfg.DatabaseURL)
+	if cfg.DatabaseURL.Reveal() != baseDB {
+		t.Errorf("DatabaseURL = %q, want value from file with trailing newline trimmed", cfg.DatabaseURL.Reveal())
 	}
-	if cfg.BootstrapToken != "file-token" {
-		t.Errorf("BootstrapToken = %q, want file-token", cfg.BootstrapToken)
+	if cfg.BootstrapToken.Reveal() != "file-token" {
+		t.Errorf("BootstrapToken = %q, want file-token", cfg.BootstrapToken.Reveal())
 	}
 	if len(warnings) != 0 {
 		t.Errorf("warnings = %v, want none", warnings)
@@ -216,7 +220,7 @@ func TestParseAcceptsPoolOnlyOptions(t *testing.T) {
 	if len(warnings) != 0 {
 		t.Fatalf("warnings = %v, want none", warnings)
 	}
-	if cfg.DatabaseURL == "" {
+	if cfg.DatabaseURL.IsEmpty() {
 		t.Fatal("DatabaseURL is empty")
 	}
 }
@@ -396,8 +400,8 @@ func TestParseValidValues(t *testing.T) {
 	if cfg.WebSessionIdleTTL != 24*time.Hour || cfg.WebSessionMaxTTL != 48*time.Hour {
 		t.Errorf("TTLs = %v/%v", cfg.WebSessionIdleTTL, cfg.WebSessionMaxTTL)
 	}
-	if cfg.BootstrapToken != "token" {
-		t.Errorf("BootstrapToken = %q", cfg.BootstrapToken)
+	if cfg.BootstrapToken.Reveal() != "token" {
+		t.Errorf("BootstrapToken = %q", cfg.BootstrapToken.Reveal())
 	}
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "SCYTALE_COOKIE_SECURE") {
 		t.Errorf("warnings = %v, want only cookie warning", warnings)

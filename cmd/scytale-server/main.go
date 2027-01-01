@@ -17,6 +17,7 @@ import (
 
 	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/httpapi"
+	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -69,7 +70,7 @@ func serve(
 	migrate func(context.Context, *pgxpool.Pool) error,
 	drain, inflight time.Duration,
 ) error {
-	pool, err := postgres.Open(context.Background(), cfg.DatabaseURL)
+	pool, err := postgres.Open(context.Background(), cfg.DatabaseURL.Reveal())
 	if err != nil {
 		return fmt.Errorf("open database pool: %w", err)
 	}
@@ -93,8 +94,14 @@ func serve(
 	if err != nil {
 		return fmt.Errorf("listen on configured address: %w", err)
 	}
+	api := httpapi.New(httpapi.Options{
+		Logger:                 logger,
+		Health:                 health,
+		Instance:               identity.New(pool),
+		BootstrapTokenRequired: cfg.BootstrapTokenRequired(),
+	})
 	srv := &http.Server{
-		Handler:           httpapi.NewHandler(logger, health),
+		Handler:           api,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,

@@ -4,6 +4,8 @@ vars:
   GOLANGCI_LINT_VERSION: v2.15.0
   GOVULNCHECK_VERSION: v1.11.0
   GITLEAKS_VERSION: v8.30.1
+  SQLC_VERSION: v1.31.1
+  OAPI_CODEGEN_VERSION: v2.9.0
 
 tasks:
   default:
@@ -15,6 +17,33 @@ tasks:
     cmds:
       - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@{{.GOLANGCI_LINT_VERSION}}
       - go install golang.org/x/vuln/cmd/govulncheck@{{.GOVULNCHECK_VERSION}}
+      - task: generator-tools
+
+  generator-tools:
+    desc: Install pinned code generators
+    cmds:
+      - go install github.com/sqlc-dev/sqlc/cmd/sqlc@{{.SQLC_VERSION}}
+      - go install github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@{{.OAPI_CODEGEN_VERSION}}
+
+  generate:
+    desc: Regenerate openapi.yaml, the Go API client and the sqlc output
+    cmds:
+      - go run ./internal/httpapi/cmd/openapi -out openapi.yaml
+      - oapi-codegen -config oapi-codegen.yaml openapi.yaml
+      - sqlc generate
+
+  generated-check:
+    desc: Fail when committed generated output is stale
+    cmds:
+      - task: generate
+      - |
+        changed="$(git diff --name-only -- openapi.yaml internal/apiclient internal/identity/internal/db)
+        $(git ls-files --others --exclude-standard -- openapi.yaml internal/apiclient internal/identity/internal/db)"
+        if [ -n "$(printf '%s' "$changed" | tr -d '[:space:]')" ]; then
+          echo "generated output is stale; run 'task generate' and stage the result:"
+          echo "$changed"
+          exit 1
+        fi
 
   check:
     desc: Fast checks that need no database (format, vet, lint, lint rules, tidy, vulnerabilities)

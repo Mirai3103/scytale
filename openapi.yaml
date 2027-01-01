@@ -1,0 +1,134 @@
+components:
+  schemas:
+    FieldError:
+      additionalProperties: false
+      properties:
+        location:
+          description: Where the error is, for example body.email or query.limit.
+          type: string
+        message:
+          description: What is wrong, without repeating the submitted value.
+          type: string
+      required:
+        - location
+        - message
+      type: object
+    InstanceStatusBody:
+      additionalProperties: false
+      properties:
+        bootstrap_token_required:
+          description: Whether browser setup requires a bootstrap token.
+          type: boolean
+        initialized:
+          description: Whether the Instance has been claimed.
+          type: boolean
+      required:
+        - initialized
+        - bootstrap_token_required
+      type: object
+    Problem:
+      additionalProperties: false
+      properties:
+        code:
+          description: Stable machine-readable error code.
+          type: string
+        detail:
+          description: Explanation specific to this occurrence.
+          type: string
+        errors:
+          description: Per-field or per-part error details.
+          items:
+            $ref: "#/components/schemas/FieldError"
+          type:
+            - array
+            - "null"
+        request_id:
+          description: Request ID, also returned in the X-Request-Id header.
+          type: string
+        status:
+          description: HTTP status code.
+          format: int64
+          type: integer
+        title:
+          description: Short summary of the problem type.
+          type: string
+        type:
+          description: URI reference identifying the problem type.
+          type: string
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - code
+        - request_id
+        - errors
+      type: object
+  securitySchemes:
+    bearerToken:
+      bearerFormat: opaque
+      description: Machine Identity Access Token.
+      scheme: bearer
+      type: http
+    sessionCookie:
+      description: Web User Session cookie. The name is scytale_session when SCYTALE_COOKIE_SECURE=false.
+      in: cookie
+      name: __Host-scytale_session
+      type: apiKey
+info:
+  title: Scytale API
+  version: v1
+openapi: 3.1.0
+paths:
+  /api/v1/instance/status:
+    get:
+      operationId: getInstanceStatus
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InstanceStatusBody"
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      summary: Read whether the Instance is initialized and whether browser setup requires a bootstrap token
+      tags:
+        - instance
+      x-scytale-auth: public
+  /livez:
+    get:
+      operationId: getLivez
+      responses:
+        "200":
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      summary: Report that the process is alive
+      tags:
+        - health
+      x-scytale-auth: public
+  /readyz:
+    get:
+      operationId: getReadyz
+      responses:
+        "200":
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      summary: Report whether the process can serve requests
+      tags:
+        - health
+      x-scytale-auth: public
