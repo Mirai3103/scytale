@@ -10,10 +10,12 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { Dialogs } from "@/proto/dialogs"
 import { DialogCtx, type DialogReq } from "@/proto/parts"
 import { armConflict, go, useLoc, useStore } from "@/proto/store"
+import * as store from "@/proto/store"
 import { VariantA } from "@/proto/VariantA"
 import { VariantB } from "@/proto/VariantB"
 import { VariantC } from "@/proto/VariantC"
 
+Object.assign(window, { __store: store }) // hook for the edge-case script
 const VARIANTS = { A: { name: "One table", C: VariantA }, B: { name: "Explorer", C: VariantB }, C: { name: "Compare Environments", C: VariantC } }
 const KEYS = Object.keys(VARIANTS) as (keyof typeof VARIANTS)[]
 const NAV = [["Secrets", KeyRoundIcon], ["Members", UsersIcon], ["Machine Identities", BotIcon], ["Roles", ShieldIcon], ["Tags", TagIcon], ["Audit Logs", ScrollTextIcon], ["Settings", SettingsIcon]] as const

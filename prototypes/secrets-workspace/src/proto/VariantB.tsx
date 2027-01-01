@@ -9,7 +9,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { ENVS, allowed, baseName, childFolders, cur, folderContents, go, hasRefs, importLabel, importsOf, referencedBy, rowsOf, segments, srcEnvKey, useStore, type Loc, type Secret } from "./store"
+import { ENVS, allowed, baseName, childFolders, cur, folderAllowed, folderContents, go, hasRefs, importLabel, importsOf, referencedBy, rowsOf, segments, srcEnvKey, useStore, type Loc, type Secret } from "./store"
 import { HistoryList } from "./dialogs"
 import { Act, SecretEditor, SecretMenu, TagList, ValueView, useDialog } from "./parts"
 
@@ -29,8 +29,8 @@ function Tree({ at, sel, depth = 0 }: { at: Loc; sel: string; depth?: number }) 
         <span className="hidden group-focus-within:flex group-hover:flex">
           <Act size="icon-xs" label="New Folder" onClick={() => open({ kind: "folder-new", at })}><FolderPlusIcon /></Act>
           {at.path !== "/" && <>
-            <Act size="icon-xs" label="Rename" onClick={() => open({ kind: "folder-rename", at })}><PencilIcon /></Act>
-            <Act size="icon-xs" label="Delete" onClick={() => open({ kind: "folder-delete", at })}><Trash2Icon /></Act>
+            <Act size="icon-xs" label="Rename" reason={folderAllowed(at)} onClick={() => open({ kind: "folder-rename", at })}><PencilIcon /></Act>
+            <Act size="icon-xs" label="Delete" reason={folderAllowed(at)} onClick={() => open({ kind: "folder-delete", at })}><Trash2Icon /></Act>
           </>}
         </span>
       </div>

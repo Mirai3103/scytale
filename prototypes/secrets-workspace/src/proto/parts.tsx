@@ -21,7 +21,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { toast } from "@/components/ui/toast"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
-  TAGS, allowed, createSecret, cur, go, hasRefs, importLabel, keyError, resolve, saveSecret, segments, setDirty,
+  TAGS, allowed, createSecret, cur, deniedRefs, go, hasRefs, importLabel, keyError, resolve, saveSecret, segments, setDirty,
   setOverride, wait, type Draft, type Import, type Loc, type Secret,
 } from "./store"
 
@@ -130,16 +130,22 @@ export function useReveal(s: Secret, all = false) {
   return { st, can, reveal, hide: () => set("hidden") }
 }
 
-export async function copyValue(s: Secret, raw = false) {
+export async function copyValue(s: Secret, mode: "default" | "raw" | "shared" = "default") {
   await wait(120)
-  const v = s.override !== undefined && !raw ? s.override : cur(s).value
+  const raw = mode === "raw", own = mode === "default" && s.override !== undefined
+  const v = own ? s.override! : cur(s).value
+  const denied = raw ? [] : deniedRefs(v, s)
+  if (denied.length) {
+    toast.add({ type: "error", title: `${s.key} was not copied`, description: `It uses ${denied[0]}, which you can't read.` })
+    return
+  }
   const refs = hasRefs(v)
   try {
     await navigator.clipboard.writeText(raw ? v : resolve(v, s))
     toast.add({
-      type: "success",
-      title: `Copied ${s.key}`,
-      description: raw ? "Raw value, references not resolved." : s.override !== undefined ? "Your Personal Override." : refs ? "References resolved." : undefined,
+      type: own ? "warning" : "success",
+      title: own ? `Copied your Personal Override of ${s.key}` : `Copied ${s.key}`,
+      description: raw ? "Raw value, references not resolved." : own ? "This is not the shared value." : refs ? "References resolved." : undefined,
     })
   } catch {
     toast.add({ type: "error", title: "Clipboard unavailable", description: "Reveal the value and copy it by hand." })
@@ -155,8 +161,8 @@ export function ValueView({
   const refs = hasRefs(v)
   const show = st === "shown"
   return (
-    <div className="flex min-w-0 items-center gap-1">
-      <div className="min-w-0 flex-1 font-mono text-xs">
+    <div className="flex min-w-0 items-center gap-1 max-sm:flex-col max-sm:items-start max-sm:gap-0">
+      <div className="w-full min-w-0 flex-1 overflow-hidden font-mono text-xs max-sm:whitespace-normal max-sm:break-all">
         {can !== true ? (
           <span className="inline-flex items-center gap-1.5 text-muted-foreground"><LockIcon className="size-3" />No read access</span>
         ) : show ? (
@@ -164,7 +170,7 @@ export function ValueView({
             {v === "" ? <span className="text-muted-foreground italic">empty</span> : resolved ? resolve(v, s) : <RefText value={v} at={s} />}
           </div>
         ) : (
-          <span className="tracking-widest text-muted-foreground">••••••••••</span>
+          <span className="tracking-widest text-muted-foreground max-sm:hidden">••••••••••</span>
         )}
         {showOverride && s.override !== undefined && (
           <div className="mt-0.5 flex items-center gap-1.5 truncate">
@@ -183,7 +189,7 @@ export function ValueView({
           <Act label={show ? "Hide value" : "Reveal value"} reason={can} onClick={show ? hide : reveal}>
             {st === "loading" ? <Spinner /> : show ? <EyeOffIcon /> : <EyeIcon />}
           </Act>
-          <Act label="Copy value" reason={can} onClick={() => copyValue(s)}><CopyIcon /></Act>
+          <Act label={s.override !== undefined ? "Copy your Personal Override" : "Copy value"} reason={s.override !== undefined || can} onClick={() => copyValue(s)}><CopyIcon /></Act>
         </div>
       )}
     </div>
@@ -203,7 +209,8 @@ export function SecretMenu({ s, onEdit }: { s: Secret; onEdit?: () => void }) {
         <DropdownMenuGroup>
           {onEdit && <DropdownMenuItem disabled={upd !== true && read !== true} onClick={onEdit}>Edit</DropdownMenuItem>}
           <DropdownMenuItem onClick={() => open({ kind: "history", secret: s })}>Version history</DropdownMenuItem>
-          <DropdownMenuItem disabled={read !== true} onClick={() => copyValue(s, true)}>Copy raw value</DropdownMenuItem>
+          {s.override !== undefined && <DropdownMenuItem disabled={read !== true} onClick={() => copyValue(s, "shared")}>Copy shared value</DropdownMenuItem>}
+          <DropdownMenuItem disabled={read !== true} onClick={() => copyValue(s, "raw")}>Copy raw value</DropdownMenuItem>
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>

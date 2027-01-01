@@ -8,7 +8,7 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { ENVS, allowed, baseName, childFolders, cur, folderContents, go, importLabel, importsOf, rowsOf, useStore, type Loc } from "./store"
+import { ENVS, allowed, baseName, childFolders, cur, folderAllowed, folderContents, go, importLabel, importsOf, rowsOf, useStore, type Loc } from "./store"
 import { Act, ImportBadge, PathCrumbs, SecretEditor, SecretMenu, TagList, ValueView, useDialog } from "./parts"
 
 export function VariantA({ env, path, secret }: Loc & { secret: string | null }) {
@@ -81,8 +81,8 @@ export function VariantA({ env, path, secret }: Loc & { secret: string | null })
                     <DropdownMenu>
                       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`Actions for ${f.path}`} />}><MoreHorizontalIcon /></DropdownMenuTrigger>
                       <DropdownMenuContent align="end"><DropdownMenuGroup>
-                        <DropdownMenuItem onClick={() => open({ kind: "folder-rename", at: f })}>Rename</DropdownMenuItem>
-                        <DropdownMenuItem variant="destructive" onClick={() => open({ kind: "folder-delete", at: f })}>Delete</DropdownMenuItem>
+                        <DropdownMenuItem disabled={folderAllowed(f) !== true} onClick={() => open({ kind: "folder-rename", at: f })}>Rename</DropdownMenuItem>
+                        <DropdownMenuItem variant="destructive" className="flex-col items-start gap-0" disabled={folderAllowed(f) !== true} onClick={() => open({ kind: "folder-delete", at: f })}>Delete{folderAllowed(f) !== true && <span className="max-w-52 text-xs whitespace-normal">{folderAllowed(f)}</span>}</DropdownMenuItem>
                       </DropdownMenuGroup></DropdownMenuContent>
                     </DropdownMenu>
                   </TableCell>

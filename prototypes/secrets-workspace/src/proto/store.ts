@@ -209,6 +209,14 @@ export const folderContents = (l: Loc) => ({
   importedBy: state.imports.filter((i) => !i.project && i.srcEnv === l.env && within(i.srcPath, l.path)).length,
 })
 
+/** Folder rename/delete needs `delete` on every Secret below it (ADR-0005). */
+export function folderAllowed(l: Loc): true | string {
+  const no = state.secrets.filter((s) => s.env === l.env && !s.deleted && within(s.path, l.path) && allowed(s, "delete") !== true)
+  return no.length ? `You don't have permission to delete ${no.length} of the Secrets inside.` : true
+}
+/** Other versions still holding this value, e.g. after a restore or a comment-only edit. */
+export const sameValue = (s: Secret, v: Version) => s.versions.filter((o) => o !== v && !o.redacted && o.value === v.value)
+
 /* ---- Secret References ---- */
 export type Seg =
   | { t: "text"; raw: string }
@@ -249,6 +257,16 @@ export const resolve = (v: string, at: Loc, seen: string[] = []): string =>
   segments(v, at, seen)
     .map((s) => (s.t === "ref" ? s.value : s.raw.startsWith("$${") ? s.raw.slice(1) : s.raw))
     .join("")
+/** Unreadable targets anywhere in the chain. Resolving must then fail as a whole, never emit partial text. */
+export const deniedRefs = (v: string, at: Loc, seen: string[] = []): string[] =>
+  segments(v, at, seen).flatMap((g) => {
+    if (g.t !== "ref") return []
+    if (g.status === "denied") return [g.target]
+    if (g.status !== "ok") return []
+    const ref = parseRef(g.raw.slice(2, -1), at)
+    const t = rowsOf(ref).find((r) => r.key === ref.key)!.secret
+    return deniedRefs(cur(t).value, t, [...seen, t.id])
+  })
 export const referencedBy = (s: Secret) =>
   state.secrets.filter(
     (o) =>
@@ -315,8 +333,9 @@ export const createFolder = (at: Loc, name: string) => {
   emit()
 }
 export const renameFolder = (at: Loc, name: string) => {
-  const to = at.path.slice(0, at.path.lastIndexOf("/") + 1) + name
-  const mv = (p: string) => (within(p, at.path) ? to + p.slice(at.path.length) : p)
+  const from = at.path // `at` may be the Folder object mutated below
+  const to = from.slice(0, from.lastIndexOf("/") + 1) + name
+  const mv = (p: string) => (within(p, from) ? to + p.slice(from.length) : p)
   state.folders.forEach((f) => f.env === at.env && (f.path = mv(f.path)))
   state.secrets.forEach((s) => s.env === at.env && (s.path = mv(s.path)))
   state.imports.forEach((i) => {
@@ -368,7 +387,7 @@ export function parseEnv(text: string): Parsed[] {
       while (!closed(v) && i < src.length - 1) v += "\n" + src[++i]
       const c = closed(v)
       v = (c ? c[0].slice(1, -1) : v.slice(1)).replace(/\\([nr"\\])/g, (_, x) => ({ n: "\n", r: "\r" })[x as "n" | "r"] ?? x)
-    } else if (v.startsWith("'")) v = v.slice(1, v.indexOf("'", 1) < 0 ? undefined : v.indexOf("'", 1))
+    } else if (v.startsWith("'")) v = v.slice(1, v.indexOf("'", 1) < 0 ? undefined : v.indexOf("'", 1)).replaceAll("${", () => "$${") // single quotes are literal
     else v = v.replace(/(^|\s+)#.*$/, "").trim()
     out.push({
       key: m[1], value: v, comment: comment.join("\n"), line: ln,
@@ -418,4 +437,5 @@ export function go(p: Partial<Record<"variant" | "env" | "path" | "secret", stri
   locSubs.forEach((f) => f())
   return true
 }
-export const setDirty = (d: boolean) => { state.dirty = d }
+export const __all = () => state.secrets // hook for the edge-case script
+export const setDirty =(d: boolean) => { state.dirty = d }

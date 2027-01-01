@@ -9,7 +9,7 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { ENVS, allowed, baseName, childFolders, cur, go, hasRefs, importLabel, importsOf, rowsOf, useStore, type Loc, type Row } from "./store"
+import { ENVS, allowed, baseName, childFolders, cur, folderAllowed, go, hasRefs, importLabel, importsOf, rowsOf, useStore, type Loc, type Row } from "./store"
 import { HistoryList } from "./dialogs"
 import { Act, PathCrumbs, SecretEditor, SecretMenu, TagList, ValueView, useDialog } from "./parts"
 
@@ -38,10 +38,10 @@ export function VariantC({ env, path, secret }: Loc & { secret: string | null })
         <InputGroup className="w-56"><InputGroupAddon><SearchIcon /></InputGroupAddon><InputGroupInput placeholder="Filter keys" value={q} onChange={(e) => setQ(e.target.value)} /></InputGroup>
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
-        <table className="w-full min-w-[820px] table-fixed border-separate border-spacing-0 text-sm">
+        <table className="w-full min-w-[820px] max-sm:min-w-[640px] table-fixed border-separate border-spacing-0 text-sm">
           <thead>
             <tr>
-              <th className="sticky top-0 left-0 z-20 w-60 border-r border-b bg-background px-3 text-left font-medium">Key</th>
+              <th className="sticky top-0 left-0 z-20 w-60 border-r max-sm:w-40 border-b bg-background px-3 text-left font-medium">Key</th>
               {cols.map((c) => {
                 const at = { env: c.slug, path }
                 return (
@@ -57,9 +57,9 @@ export function VariantC({ env, path, secret }: Loc & { secret: string | null })
                           <DropdownMenuItem onClick={() => open({ kind: "env-import", at })}><UploadIcon />Import .env</DropdownMenuItem>
                           <DropdownMenuItem onClick={() => open({ kind: "env-export", at })}><DownloadIcon />Export</DropdownMenuItem>
                           <DropdownMenuItem onClick={() => open({ kind: "folder-new", at })}><FolderPlusIcon />New Folder</DropdownMenuItem>
-                          <DropdownMenuItem disabled={path === "/"} onClick={() => open({ kind: "folder-rename", at })}>Rename this Folder</DropdownMenuItem>
+                          <DropdownMenuItem disabled={path === "/" || folderAllowed(at) !== true} onClick={() => open({ kind: "folder-rename", at })}>Rename this Folder</DropdownMenuItem>
                           <DropdownMenuItem onClick={() => open({ kind: "deleted", at })}>Deleted Secrets</DropdownMenuItem>
-                          <DropdownMenuItem variant="destructive" disabled={path === "/"} onClick={() => open({ kind: "folder-delete", at })}>Delete this Folder</DropdownMenuItem>
+                          <DropdownMenuItem variant="destructive" disabled={path === "/" || folderAllowed(at) !== true} onClick={() => open({ kind: "folder-delete", at })}>Delete this Folder</DropdownMenuItem>
                         </DropdownMenuGroup></DropdownMenuContent>
                       </DropdownMenu>
                     </div>

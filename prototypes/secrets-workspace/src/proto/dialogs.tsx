@@ -18,7 +18,7 @@ import { toast } from "@/components/ui/toast"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import {
   addImport, allowed, applyImport, baseName, childFolders, createFolder, cur, deleteFolder, deleteSecret, folderContents, go,
-  importLabel, importsOf, moveImport, parseEnv, redact, referencedBy, removeImport, renameFolder, resolve, restore, rowsOf, undelete,
+  importLabel, importsOf, moveImport, parseEnv, redact, referencedBy, removeImport, renameFolder, resolve, restore, rowsOf, sameValue, undelete, deniedRefs,
   useStore, type Loc, type Mode, type Secret, type Version,
 } from "./store"
 import { Act, RefText, TagList, type DialogReq } from "./parts"
@@ -62,7 +62,13 @@ export function HistoryList({ s }: { s: Secret }) {
         )
       })}
       <Confirm open={!!ask} title={`Redact v${ask?.v} of ${s.key}?`} action="Redact value" onClose={() => setAsk(null)} onYes={() => ask && redact(ask)}>
-        The value is erased permanently and this version can no longer be restored. The entry stays in the history.
+        <p>The value is erased permanently and this version can no longer be restored. The entry stays in the history.</p>
+        {ask && sameValue(s, ask).length > 0 && (
+          <p className="mt-2 font-medium text-destructive">
+            {sameValue(s, ask).map((v) => `v${v.v}`).join(", ")} {sameValue(s, ask).length === 1 ? "has" : "have"} the same value and will still show it.
+            {sameValue(s, ask).includes(cur(s)) && " That includes the current version, so change the Secret's value first."}
+          </p>
+        )}
       </Confirm>
     </ol>
   )
@@ -94,7 +100,11 @@ function FolderForm({ at, rename, close }: { at: Loc; rename: boolean; close: ()
     <form className="flex flex-col gap-4" onSubmit={(e) => {
       e.preventDefault()
       if (!name || err) return
-      if (rename) go({ path: renameFolder(at, name) }); else createFolder(at, name)
+      if (rename) {
+        const from = at.path, here = new URLSearchParams(window.location.search).get("path") ?? "/"
+        const to = renameFolder(at, name)
+        if (here === from || here.startsWith(from + "/")) go({ path: to + here.slice(from.length) })
+      } else createFolder(at, name)
       close()
     }}>
       <DialogHeader>
@@ -230,6 +240,7 @@ function EnvExport({ at }: { at: Loc }) {
   const [show, setShow] = React.useState(false)
   const all = rowsOf(at).filter((r) => imp || !r.from)
   const rows = all.filter((r) => allowed(r.secret, "read_value") === true)
+  const blocked = res ? rows.filter((r) => deniedRefs(own && r.secret.override !== undefined ? r.secret.override : cur(r.secret).value, r.secret).length) : []
   const val = (s: Secret) => { const v = own && s.override !== undefined ? s.override : cur(s).value; return res ? resolve(v, s) : v }
   const esc = (v: string) => v.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("\n", "\\n").replaceAll("\r", "\\r")
   const render = (mask: boolean) => {
@@ -261,9 +272,12 @@ function EnvExport({ at }: { at: Loc }) {
       {rows.length < all.length && (
         <Alert><LockIcon /><AlertTitle>{all.length - rows.length} left out</AlertTitle><AlertDescription>You can't read the value of {all.filter((r) => !rows.includes(r)).map((r) => r.key).join(", ")}.</AlertDescription></Alert>
       )}
+      {blocked.length > 0 && (
+        <Alert variant="destructive"><LockIcon /><AlertTitle>Can't export resolved values</AlertTitle><AlertDescription>{blocked.map((r) => r.key).join(", ")} uses a Secret you can't read. Turn off "Resolve references" to export the raw text.</AlertDescription></Alert>
+      )}
       <DialogFooter>
-        <Button variant="outline" onClick={() => void navigator.clipboard.writeText(render(false)).then(() => toast.add({ type: "success", title: "Copied export" }))}>Copy</Button>
-        <Button onClick={() => {
+        <Button variant="outline" disabled={blocked.length > 0} onClick={() => void navigator.clipboard.writeText(render(false)).then(() => toast.add({ type: "success", title: "Copied export" }))}>Copy</Button>
+        <Button disabled={blocked.length > 0} onClick={() => {
           const a = document.createElement("a")
           a.href = URL.createObjectURL(new Blob([render(false)]))
           a.download = fmt === "json" ? "secrets.json" : `${at.env}.env`
