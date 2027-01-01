@@ -1,0 +1,431 @@
+package config_test
+
+import (
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Mirai3103/scytale/internal/config"
+)
+
+const (
+	baseDB     = "postgres://scytale:postgres@localhost:5432/scytale?sslmode=disable" //nolint:gosec // test fixture, not a real credential
+	basePublic = "https://scytale.example.com"
+	secret     = "TOP-SECRET-VALUE-do-not-print"
+)
+
+func baseEnv(extra ...string) []string {
+	return append([]string{
+		"SCYTALE_DATABASE_URL=" + baseDB,
+		"SCYTALE_PUBLIC_URL=" + basePublic,
+	}, extra...)
+}
+
+func noFiles(t *testing.T) func(string) ([]byte, error) {
+	t.Helper()
+	return func(path string) ([]byte, error) {
+		t.Fatalf("unexpected file read of %q", path)
+		return nil, os.ErrNotExist
+	}
+}
+
+func parse(t *testing.T, env []string) (config.Config, []string, error) {
+	t.Helper()
+	return config.Parse(env, noFiles(t))
+}
+
+func TestParseDefaults(t *testing.T) {
+	cfg, warnings, err := parse(t, baseEnv())
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("Parse() warnings = %v, want none", warnings)
+	}
+	if cfg.DatabaseURL != baseDB {
+		t.Errorf("DatabaseURL = %q, want base URL", cfg.DatabaseURL)
+	}
+	if cfg.PublicURL == nil || cfg.PublicURL.String() != basePublic {
+		t.Errorf("PublicURL = %v, want %s", cfg.PublicURL, basePublic)
+	}
+	if !cfg.CookieSecure {
+		t.Error("CookieSecure default = false, want true")
+	}
+	if !cfg.AutoMigrate {
+		t.Error("AutoMigrate default = false, want true")
+	}
+	if cfg.AuditRetentionDays != 365 {
+		t.Errorf("AuditRetentionDays = %d, want 365", cfg.AuditRetentionDays)
+	}
+	if cfg.ListenAddr != ":8080" {
+		t.Errorf("ListenAddr = %q, want :8080", cfg.ListenAddr)
+	}
+	if cfg.LogLevel != slog.LevelInfo {
+		t.Errorf("LogLevel = %v, want info", cfg.LogLevel)
+	}
+	if cfg.WebSessionIdleTTL != 7*24*time.Hour {
+		t.Errorf("WebSessionIdleTTL = %v, want 168h", cfg.WebSessionIdleTTL)
+	}
+	if cfg.WebSessionMaxTTL != 30*24*time.Hour {
+		t.Errorf("WebSessionMaxTTL = %v, want 720h", cfg.WebSessionMaxTTL)
+	}
+	if cfg.MigrateDatabaseURL != "" || cfg.BootstrapToken != "" {
+		t.Errorf("optional values unexpectedly set: %+v", cfg)
+	}
+}
+
+func TestParseReportsAllProblemsAtOnceWithoutValues(t *testing.T) {
+	env := []string{
+		"SCYTALE_PUBLIC_URL=http://scytale.example.com/" + secret,
+		"SCYTALE_COOKIE_SECURE=" + secret,
+		"SCYTALE_TRUSTED_PROXIES=" + secret,
+		"SCYTALE_TRUSTED_ORIGINS=" + secret,
+		"SCYTALE_AUTO_MIGRATE=" + secret,
+		"SCYTALE_AUDIT_RETENTION_DAYS=" + secret,
+		"SCYTALE_LISTEN_ADDR=" + secret,
+		"SCYTALE_LOG_LEVEL=" + secret,
+		"SCYTALE_WEB_SESSION_IDLE_TTL=" + secret,
+		"SCYTALE_WEB_SESSION_MAX_TTL=" + secret,
+		"SCYTALE_MIGRATE_DATABASE_URL=" + secret,
+		"SCYTALE_BOOTSTRAP_TOKEN=" + secret,
+		"SCYTALE_BOOTSTRAP_TOKEN_FILE=/does/not/matter",
+	}
+	_, _, err := config.Parse(env, noFiles(t))
+	if err == nil {
+		t.Fatal("Parse() error = nil, want configuration error")
+	}
+	msg := err.Error()
+	for _, name := range []string{
+		"SCYTALE_DATABASE_URL",
+		"SCYTALE_PUBLIC_URL",
+		"SCYTALE_COOKIE_SECURE",
+		"SCYTALE_TRUSTED_PROXIES",
+		"SCYTALE_TRUSTED_ORIGINS",
+		"SCYTALE_AUTO_MIGRATE",
+		"SCYTALE_AUDIT_RETENTION_DAYS",
+		"SCYTALE_LISTEN_ADDR",
+		"SCYTALE_LOG_LEVEL",
+		"SCYTALE_WEB_SESSION_IDLE_TTL",
+		"SCYTALE_WEB_SESSION_MAX_TTL",
+		"SCYTALE_MIGRATE_DATABASE_URL",
+		"SCYTALE_BOOTSTRAP_TOKEN",
+	} {
+		if !strings.Contains(msg, name) {
+			t.Errorf("error %q does not name %s", msg, name)
+		}
+	}
+	if strings.Contains(msg, secret) {
+		t.Errorf("error %q leaks a setting value", msg)
+	}
+	var cfgErr *config.ConfigError
+	if !errors.As(err, &cfgErr) {
+		t.Errorf("error type = %T, want *config.ConfigError", err)
+	}
+	if len(cfgErr.Problems) < 10 {
+		t.Errorf("Problems = %d, want every problem reported in one run", len(cfgErr.Problems))
+	}
+}
+
+func TestParseRequiresDatabaseAndPublicURL(t *testing.T) {
+	_, _, err := parse(t, nil)
+	if err == nil {
+		t.Fatal("Parse() error = nil, want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "SCYTALE_DATABASE_URL is required") {
+		t.Errorf("error %q does not say database URL is required", msg)
+	}
+	if !strings.Contains(msg, "SCYTALE_PUBLIC_URL is required") {
+		t.Errorf("error %q does not say public URL is required", msg)
+	}
+}
+
+func TestParseRejectsBothDirectAndFileForms(t *testing.T) {
+	env := baseEnv(
+		"SCYTALE_DATABASE_URL_FILE="+secret,
+		"SCYTALE_BOOTSTRAP_TOKEN="+secret,
+		"SCYTALE_BOOTSTRAP_TOKEN_FILE="+secret,
+	)
+	_, _, err := parse(t, env)
+	if err == nil {
+		t.Fatal("Parse() error = nil, want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "SCYTALE_DATABASE_URL") || !strings.Contains(msg, "SCYTALE_BOOTSTRAP_TOKEN") {
+		t.Errorf("error %q does not name both conflicting settings", msg)
+	}
+	if strings.Contains(msg, secret) || strings.Contains(msg, baseDB) {
+		t.Errorf("error %q leaks a setting value", msg)
+	}
+}
+
+func TestParseFileVariants(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	dbPath := write("db", baseDB+"\n")
+	tokenPath := write("token", "file-token\n")
+	migratePath := write("migrate", "postgres://scytale:postgres@db.example.com:5432/scytale?sslmode=verify-full")
+	cfg, warnings, err := config.Parse([]string{
+		"SCYTALE_DATABASE_URL_FILE=" + dbPath,
+		"SCYTALE_PUBLIC_URL=" + basePublic,
+		"SCYTALE_BOOTSTRAP_TOKEN_FILE=" + tokenPath,
+		"SCYTALE_MIGRATE_DATABASE_URL_FILE=" + migratePath,
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.DatabaseURL != baseDB {
+		t.Errorf("DatabaseURL = %q, want value from file with trailing newline trimmed", cfg.DatabaseURL)
+	}
+	if cfg.BootstrapToken != "file-token" {
+		t.Errorf("BootstrapToken = %q, want file-token", cfg.BootstrapToken)
+	}
+	if cfg.MigrateDatabaseURL != "postgres://scytale:postgres@db.example.com:5432/scytale?sslmode=verify-full" { //nolint:gosec // test fixture, not a real credential
+		t.Errorf("MigrateDatabaseURL = %q, want value from file", cfg.MigrateDatabaseURL)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+}
+
+func TestParseUnreadableFileNamesSettingOnly(t *testing.T) {
+	env := baseEnv("SCYTALE_DATABASE_URL_FILE=/nonexistent/" + secret)
+	_, _, err := config.Parse(env, func(string) ([]byte, error) {
+		return nil, os.ErrPermission
+	})
+	if err == nil {
+		t.Fatal("Parse() error = nil, want error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("error %q leaks path", err)
+	}
+	if !strings.Contains(err.Error(), "SCYTALE_DATABASE_URL_FILE") {
+		t.Errorf("error %q does not name the setting", err)
+	}
+}
+
+func TestParseUnknownScytaleSettingWarns(t *testing.T) {
+	cfg, warnings, err := parse(t, baseEnv("SCYTALE_TYPO=whatever", "OTHER_VAR=ignored"))
+	_ = cfg
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "SCYTALE_TYPO") {
+		t.Errorf("warnings = %v, want one warning naming SCYTALE_TYPO", warnings)
+	}
+	if strings.Contains(warnings[0], "whatever") {
+		t.Errorf("warning %q leaks value", warnings[0])
+	}
+}
+
+func TestParseDatabaseConnectionWarning(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		warning bool
+	}{
+		{"local no sslmode", "postgres://u:p@localhost:5432/db", false},
+		{"loopback IP", "postgres://u:p@127.0.0.1:5432/db?sslmode=disable", false},
+		{"remote no sslmode", "postgres://u:p@db.example.com:5432/db", true},
+		{"remote disable", "postgres://u:p@db.example.com:5432/db?sslmode=disable", true},
+		{"remote require", "postgres://u:p@db.example.com:5432/db?sslmode=require", true},
+		{"remote verify-ca", "postgres://u:p@db.example.com:5432/db?sslmode=verify-ca", true},
+		{"remote verify-full", "postgres://u:p@db.example.com:5432/db?sslmode=verify-full", false},
+		{"ipv6 loopback", "postgres://u:p@[::1]:5432/db", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, warnings, err := parse(t, []string{
+				"SCYTALE_DATABASE_URL=" + tc.url,
+				"SCYTALE_PUBLIC_URL=" + basePublic,
+			})
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			got := false
+			for _, w := range warnings {
+				if strings.Contains(w, "SCYTALE_DATABASE_URL") && strings.Contains(w, "verify-full") {
+					got = true
+				}
+			}
+			if got != tc.warning {
+				t.Errorf("warning = %v, want %v (warnings: %v)", got, tc.warning, warnings)
+			}
+		})
+	}
+}
+
+func TestParsePublicURLRules(t *testing.T) {
+	tests := []struct {
+		name         string
+		publicURL    string
+		cookieSecure string
+		wantErr      bool
+	}{
+		{"https non-loopback", "https://scytale.example.com", "", false},
+		{"http non-loopback secure", "http://scytale.example.com", "", true},
+		{"http non-loopback insecure", "http://scytale.example.com", "false", false},
+		{"http localhost", "http://localhost:8080", "", false},
+		{"http loopback IP", "http://127.0.0.1:8080", "", false},
+		{"http ipv6 loopback", "http://[::1]:8080", "", false},
+		{"http 127.0.0.2", "http://127.0.0.2:8080", "", false},
+		{"ftp scheme", "ftp://scytale.example.com", "", true},
+		{"relative", "/relative", "", true},
+		{"with query", "https://scytale.example.com?x=1", "", true},
+		{"with userinfo", "https://user:pass@scytale.example.com", "", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := []string{
+				"SCYTALE_DATABASE_URL=" + baseDB,
+				"SCYTALE_PUBLIC_URL=" + tc.publicURL,
+			}
+			if tc.cookieSecure != "" {
+				env = append(env, "SCYTALE_COOKIE_SECURE="+tc.cookieSecure)
+			}
+			_, warnings, err := parse(t, env)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Parse() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "SCYTALE_PUBLIC_URL") {
+				t.Errorf("error %q does not name SCYTALE_PUBLIC_URL", err)
+			}
+			if err != nil && strings.Contains(err.Error(), tc.publicURL) {
+				t.Errorf("error %q leaks value", err)
+			}
+			if tc.cookieSecure == "false" {
+				found := false
+				for _, w := range warnings {
+					if strings.Contains(w, "SCYTALE_COOKIE_SECURE") {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("warnings = %v, want COOKIE_SECURE=false warning", warnings)
+				}
+			}
+		})
+	}
+}
+
+func TestParseCookieSecureWarning(t *testing.T) {
+	cfg, warnings, err := parse(t, baseEnv("SCYTALE_COOKIE_SECURE=false"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.CookieSecure {
+		t.Error("CookieSecure = true, want false")
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "SCYTALE_COOKIE_SECURE") {
+		t.Errorf("warnings = %v, want cookie warning", warnings)
+	}
+}
+
+func TestParseValidValues(t *testing.T) {
+	cfg, warnings, err := parse(t, baseEnv(
+		"SCYTALE_COOKIE_SECURE=false",
+		"SCYTALE_TRUSTED_PROXIES=10.0.0.0/8, 192.168.1.0/24,::1/128",
+		"SCYTALE_TRUSTED_ORIGINS=https://app.example.com, http://localhost:5173/",
+		"SCYTALE_AUTO_MIGRATE=false",
+		"SCYTALE_AUDIT_RETENTION_DAYS=0",
+		"SCYTALE_LISTEN_ADDR=127.0.0.1:9090",
+		"SCYTALE_LOG_LEVEL=debug",
+		"SCYTALE_WEB_SESSION_IDLE_TTL=24h",
+		"SCYTALE_WEB_SESSION_MAX_TTL=48h",
+		"SCYTALE_BOOTSTRAP_TOKEN=token",
+	))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if len(cfg.TrustedProxies) != 3 {
+		t.Errorf("TrustedProxies = %v, want 3 prefixes", cfg.TrustedProxies)
+	}
+	if got, want := strings.Join(cfg.TrustedOrigins, ","), "https://app.example.com,http://localhost:5173"; got != want {
+		t.Errorf("TrustedOrigins = %q, want %q", got, want)
+	}
+	if cfg.AutoMigrate {
+		t.Error("AutoMigrate = true, want false")
+	}
+	if cfg.AuditRetentionDays != 0 {
+		t.Errorf("AuditRetentionDays = %d, want 0", cfg.AuditRetentionDays)
+	}
+	if cfg.ListenAddr != "127.0.0.1:9090" || cfg.LogLevel != slog.LevelDebug {
+		t.Errorf("ListenAddr/LogLevel = %q/%v", cfg.ListenAddr, cfg.LogLevel)
+	}
+	if cfg.WebSessionIdleTTL != 24*time.Hour || cfg.WebSessionMaxTTL != 48*time.Hour {
+		t.Errorf("TTLs = %v/%v", cfg.WebSessionIdleTTL, cfg.WebSessionMaxTTL)
+	}
+	if cfg.BootstrapToken != "token" {
+		t.Errorf("BootstrapToken = %q", cfg.BootstrapToken)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "SCYTALE_COOKIE_SECURE") {
+		t.Errorf("warnings = %v, want only cookie warning", warnings)
+	}
+}
+
+func TestParseRejectsInvalidValues(t *testing.T) {
+	tests := []struct {
+		name string
+		env  string
+	}{
+		{"database scheme", "SCYTALE_DATABASE_URL=https://example.com/db"},
+		{"database empty", "SCYTALE_DATABASE_URL="},
+		{"proxies", "SCYTALE_TRUSTED_PROXIES=not-a-cidr"},
+		{"proxies empty entry", "SCYTALE_TRUSTED_PROXIES=10.0.0.0/8,"},
+		{"origins", "SCYTALE_TRUSTED_ORIGINS=https://example.com/path"},
+		{"cookie", "SCYTALE_COOKIE_SECURE=maybe"},
+		{"auto migrate", "SCYTALE_AUTO_MIGRATE=maybe"},
+		{"retention negative", "SCYTALE_AUDIT_RETENTION_DAYS=-1"},
+		{"retention too small", "SCYTALE_AUDIT_RETENTION_DAYS=29"},
+		{"retention not number", "SCYTALE_AUDIT_RETENTION_DAYS=abc"},
+		{"listen addr", "SCYTALE_LISTEN_ADDR=not-an-address"},
+		{"listen port", "SCYTALE_LISTEN_ADDR=:99999"},
+		{"log level", "SCYTALE_LOG_LEVEL=trace"},
+		{"idle ttl", "SCYTALE_WEB_SESSION_IDLE_TTL=0s"},
+		{"max ttl", "SCYTALE_WEB_SESSION_MAX_TTL=nonsense"},
+		{"migrate database URL", "SCYTALE_MIGRATE_DATABASE_URL=bad"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := baseEnv(tc.env)
+			if strings.HasPrefix(tc.env, "SCYTALE_DATABASE_URL=") {
+				env = []string{tc.env, "SCYTALE_PUBLIC_URL=" + basePublic}
+			}
+			_, _, err := parse(t, env)
+			if err == nil {
+				t.Fatal("Parse() error = nil, want error")
+			}
+			setting := strings.SplitN(tc.env, "=", 2)[0]
+			if !strings.Contains(err.Error(), setting) {
+				t.Errorf("error %q does not name %s", err, setting)
+			}
+		})
+	}
+}
+
+func TestParseRetentionBoundary(t *testing.T) {
+	cfg, _, err := parse(t, baseEnv("SCYTALE_AUDIT_RETENTION_DAYS=30"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if cfg.AuditRetentionDays != 30 {
+		t.Errorf("AuditRetentionDays = %d, want 30", cfg.AuditRetentionDays)
+	}
+}
+
+func TestTestDatabaseURLReadsEnvironment(t *testing.T) {
+	t.Setenv("SCYTALE_TEST_DATABASE_URL", "postgres://example/test")
+	if got := config.TestDatabaseURL(); got != "postgres://example/test" {
+		t.Errorf("TestDatabaseURL() = %q", got)
+	}
+}
