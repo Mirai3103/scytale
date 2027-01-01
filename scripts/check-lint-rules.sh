@@ -1,7 +1,7 @@
 #!/bin/sh
-# Verify that each custom lint rule rejects its sample file. If a rule is
-# removed, the sample stops producing an issue, this check fails, and the
-# build fails with it.
+# Verify that every configured custom lint rule rejects its sample file. If a
+# rule is removed or added without a sample, this check fails and with it the
+# build.
 set -eu
 
 gopath_bin="$(go env GOPATH)/bin"
@@ -9,6 +9,26 @@ if command -v cygpath >/dev/null 2>&1; then
   gopath_bin="$(cygpath -u "$gopath_bin")"
 fi
 export PATH="$gopath_bin:$PATH"
+
+config_rules="$(
+  awk '
+    /^    depguard:/ { in_dep = 1; next }
+    in_dep && /^    [a-z]/ { exit }
+    in_dep && /^      rules:/ { in_rules = 1; next }
+    in_rules && /^        [A-Za-z0-9_-]+:$/ {
+      name = $1
+      sub(/:$/, "", name)
+      print name
+    }
+  ' .golangci.yml | sort
+)"
+expected_rules="$(printf '%s\n' config-leaf postgres-is-infrastructure | sort)"
+if [ "$config_rules" != "$expected_rules" ]; then
+  echo "depguard rules in .golangci.yml do not match the sampled rules:" >&2
+  echo "configured: $config_rules" >&2
+  echo "expected: $expected_rules" >&2
+  exit 1
+fi
 
 output_file="$(mktemp)"
 trap 'rm -f "$output_file"' EXIT
@@ -34,16 +54,18 @@ if [ "$status" -eq 0 ]; then
 fi
 
 check_sample() {
-  local file="$1"
-  local linter="$2"
-  if ! grep -F -- "$file" "$output_file" | grep -qF -- "($linter)"; then
-    echo "sample $file was not rejected by $linter" >&2
+  file="$1"
+  linter="$2"
+  marker="$3"
+  if ! grep -F -- "$file" "$output_file" | grep -F -- "($linter)" | grep -qF -- "$marker"; then
+    echo "sample $file was not rejected by $linter ($marker)" >&2
     cat "$output_file" >&2
     exit 1
   fi
   echo "ok: $linter rejects $file"
 }
 
-check_sample config_import_direction.go depguard
-check_sample postgres_import_direction.go depguard
-check_sample env_read.go forbidigo
+check_sample config_import_direction.go depguard config-leaf
+check_sample postgres_import_direction.go depguard postgres-is-infrastructure
+check_sample env_read.go forbidigo os.Getenv
+check_sample syscall_env_read.go forbidigo syscall.Environ

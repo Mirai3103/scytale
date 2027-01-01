@@ -65,6 +65,37 @@ func TestReadyzPassesBoundedContextToCheck(t *testing.T) {
 	}
 }
 
+func TestReadyzLogsFailureCauseButResponseBodyStaysEmpty(t *testing.T) {
+	var buf bytes.Buffer
+	health := httpapi.NewHealth(func(context.Context) error {
+		return errors.New("database unavailable: backend detail")
+	})
+	health.MarkReady()
+	handler := httpapi.NewHandler(logging.New(&buf, slog.LevelWarn), health)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("body = %q, want no detail", rec.Body.String())
+	}
+	output := buf.String()
+	if !strings.Contains(output, "backend detail") {
+		t.Errorf("log output = %q, want readiness failure cause", output)
+	}
+	if !strings.Contains(output, "readiness check failed") {
+		t.Errorf("log output = %q, want readiness log message", output)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("log line is not JSON: %v (%s)", err, line)
+		}
+	}
+}
+
 func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.New(&buf, slog.LevelInfo)

@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["16", "18"]
+        postgres: ["16", "19"]
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}

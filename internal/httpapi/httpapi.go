@@ -44,15 +44,19 @@ func (h *Health) BeginShutdown() {
 }
 
 // Ready reports whether startup finished, shutdown has not begun, and check
-// succeeds.
-func (h *Health) Ready(ctx context.Context) bool {
+// succeeds. A failing check returns its error so callers can log the cause
+// without exposing it in an HTTP response.
+func (h *Health) Ready(ctx context.Context) (bool, error) {
 	if h.shuttingDown.Load() || !h.ready.Load() {
-		return false
+		return false, nil
 	}
 	if h.check == nil {
-		return true
+		return true, nil
 	}
-	return h.check(ctx) == nil
+	if err := h.check(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // NewHandler returns the public HTTP handler for the server.
@@ -64,7 +68,14 @@ func NewHandler(logger *slog.Logger, health *Health) http.Handler {
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), readyCheckBudget)
 		defer cancel()
-		if health.Ready(ctx) {
+		ready, err := health.Ready(ctx)
+		if err != nil && logger != nil {
+			logger.Warn("readiness check failed",
+				slog.String("request_id", requestIDFromContext(r.Context())),
+				slog.String("error", err.Error()),
+			)
+		}
+		if ready {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -73,18 +84,26 @@ func NewHandler(logger *slog.Logger, health *Health) http.Handler {
 	return withRequestObservability(logger, mux)
 }
 
+type requestIDKey struct{}
+
+func requestIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
 func withRequestObservability(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := newRequestID()
+		ctx := context.WithValue(r.Context(), requestIDKey{}, id)
 		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		recorder.Header().Set(requestIDHeader, id)
 		recorder.Header().Set("Cache-Control", "no-store")
 
-		next.ServeHTTP(recorder, r)
+		next.ServeHTTP(recorder, r.WithContext(ctx))
 
 		if logger != nil {
-			logger.Info("request",
+			logger.InfoContext(ctx, "request",
 				slog.String("request_id", id),
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),

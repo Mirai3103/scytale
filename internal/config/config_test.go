@@ -73,7 +73,7 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.WebSessionMaxTTL != 30*24*time.Hour {
 		t.Errorf("WebSessionMaxTTL = %v, want 720h", cfg.WebSessionMaxTTL)
 	}
-	if cfg.MigrateDatabaseURL != "" || cfg.BootstrapToken != "" {
+	if cfg.BootstrapToken != "" {
 		t.Errorf("optional values unexpectedly set: %+v", cfg)
 	}
 }
@@ -90,7 +90,6 @@ func TestParseReportsAllProblemsAtOnceWithoutValues(t *testing.T) {
 		"SCYTALE_LOG_LEVEL=" + secret,
 		"SCYTALE_WEB_SESSION_IDLE_TTL=" + secret,
 		"SCYTALE_WEB_SESSION_MAX_TTL=" + secret,
-		"SCYTALE_MIGRATE_DATABASE_URL=" + secret,
 		"SCYTALE_BOOTSTRAP_TOKEN=" + secret,
 		"SCYTALE_BOOTSTRAP_TOKEN_FILE=/does/not/matter",
 	}
@@ -111,7 +110,6 @@ func TestParseReportsAllProblemsAtOnceWithoutValues(t *testing.T) {
 		"SCYTALE_LOG_LEVEL",
 		"SCYTALE_WEB_SESSION_IDLE_TTL",
 		"SCYTALE_WEB_SESSION_MAX_TTL",
-		"SCYTALE_MIGRATE_DATABASE_URL",
 		"SCYTALE_BOOTSTRAP_TOKEN",
 	} {
 		if !strings.Contains(msg, name) {
@@ -174,12 +172,10 @@ func TestParseFileVariants(t *testing.T) {
 	}
 	dbPath := write("db", baseDB+"\n")
 	tokenPath := write("token", "file-token\n")
-	migratePath := write("migrate", "postgres://scytale:postgres@db.example.com:5432/scytale?sslmode=verify-full")
 	cfg, warnings, err := config.Parse([]string{
 		"SCYTALE_DATABASE_URL_FILE=" + dbPath,
 		"SCYTALE_PUBLIC_URL=" + basePublic,
 		"SCYTALE_BOOTSTRAP_TOKEN_FILE=" + tokenPath,
-		"SCYTALE_MIGRATE_DATABASE_URL_FILE=" + migratePath,
 	}, os.ReadFile)
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
@@ -190,11 +186,38 @@ func TestParseFileVariants(t *testing.T) {
 	if cfg.BootstrapToken != "file-token" {
 		t.Errorf("BootstrapToken = %q, want file-token", cfg.BootstrapToken)
 	}
-	if cfg.MigrateDatabaseURL != "postgres://scytale:postgres@db.example.com:5432/scytale?sslmode=verify-full" { //nolint:gosec // test fixture, not a real credential
-		t.Errorf("MigrateDatabaseURL = %q, want value from file", cfg.MigrateDatabaseURL)
-	}
 	if len(warnings) != 0 {
 		t.Errorf("warnings = %v, want none", warnings)
+	}
+}
+
+func TestParseIgnoresMigrateDatabaseURL(t *testing.T) {
+	env := baseEnv(
+		"SCYTALE_MIGRATE_DATABASE_URL=not-a-url",
+		"SCYTALE_MIGRATE_DATABASE_URL_FILE=/does/not/exist",
+	)
+	_, warnings, err := parse(t, env)
+	if err != nil {
+		t.Fatalf("Parse() error = %v, want migrate URL to be ignored by the server", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %v, want none (known setting)", warnings)
+	}
+}
+
+func TestParseAcceptsPoolOnlyOptions(t *testing.T) {
+	cfg, warnings, err := parse(t, []string{
+		"SCYTALE_DATABASE_URL=postgres://scytale:postgres@localhost:5432/scytale?sslmode=disable&pool_max_conns=5",
+		"SCYTALE_PUBLIC_URL=" + basePublic,
+	})
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", warnings)
+	}
+	if cfg.DatabaseURL == "" {
+		t.Fatal("DatabaseURL is empty")
 	}
 }
 
@@ -242,6 +265,13 @@ func TestParseDatabaseConnectionWarning(t *testing.T) {
 		{"remote verify-ca", "postgres://u:p@db.example.com:5432/db?sslmode=verify-ca", true},
 		{"remote verify-full", "postgres://u:p@db.example.com:5432/db?sslmode=verify-full", false},
 		{"ipv6 loopback", "postgres://u:p@[::1]:5432/db", false},
+		{"host query overrides to remote", "postgres://u:p@localhost:5432/db?host=192.0.2.1&sslmode=disable", true},
+		{"host query remote verify-full", "postgres://u:p@localhost:5432/db?host=192.0.2.1&sslmode=verify-full", false},
+		{"multi-host remote verify-full", "postgres://u:p@db1.example.com,db2.example.com:5432/db?sslmode=verify-full", false},
+		{"fallback remote weaker", "postgres://u:p@db1.example.com,db2.example.com:5432/db?sslmode=require", true},
+		{"mixed local and remote", "postgres://u:p@localhost,db2.example.com:5432/db?sslmode=disable", true},
+		{"remote verify-ca", "postgres://u:p@db.example.com:5432/db?sslmode=verify-ca", true},
+		{"unix socket local", "postgres:///db?host=/var/run/postgresql", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -283,6 +313,7 @@ func TestParsePublicURLRules(t *testing.T) {
 		{"relative", "/relative", "", true},
 		{"with query", "https://scytale.example.com?x=1", "", true},
 		{"with userinfo", "https://user:pass@scytale.example.com", "", true},
+		{"https empty hostname", "https://:443", "", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -380,6 +411,10 @@ func TestParseRejectsInvalidValues(t *testing.T) {
 	}{
 		{"database scheme", "SCYTALE_DATABASE_URL=https://example.com/db"},
 		{"database empty", "SCYTALE_DATABASE_URL="},
+		{"database sslmode", "SCYTALE_DATABASE_URL=postgres://u:p@localhost:5432/db?sslmode=bogus"},
+		{"database port", "SCYTALE_DATABASE_URL=postgres://u:p@localhost:99999/db"},
+		{"database connect timeout", "SCYTALE_DATABASE_URL=postgres://u:p@localhost:5432/db?connect_timeout=x"},
+		{"database pool option", "SCYTALE_DATABASE_URL=postgres://u:p@localhost:5432/db?pool_max_conns=nope"},
 		{"proxies", "SCYTALE_TRUSTED_PROXIES=not-a-cidr"},
 		{"proxies empty entry", "SCYTALE_TRUSTED_PROXIES=10.0.0.0/8,"},
 		{"origins", "SCYTALE_TRUSTED_ORIGINS=https://example.com/path"},
@@ -393,7 +428,6 @@ func TestParseRejectsInvalidValues(t *testing.T) {
 		{"log level", "SCYTALE_LOG_LEVEL=trace"},
 		{"idle ttl", "SCYTALE_WEB_SESSION_IDLE_TTL=0s"},
 		{"max ttl", "SCYTALE_WEB_SESSION_MAX_TTL=nonsense"},
-		{"migrate database URL", "SCYTALE_MIGRATE_DATABASE_URL=bad"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

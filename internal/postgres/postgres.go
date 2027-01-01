@@ -3,7 +3,6 @@ package postgres
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,7 +14,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/postgres/migrations"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	_ "github.com/jackc/pgx/v5/stdlib" // registers the pgx database/sql driver for goose
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 )
 
@@ -35,12 +34,15 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// Migrate applies every embedded migration once, forward only.
-func Migrate(ctx context.Context, databaseURL string) error {
-	db, err := sql.Open("pgx", databaseURL)
-	if err != nil {
-		return errors.New("open database for migration")
+// Migrate applies every embedded migration once, forward only. It reuses the
+// pool's resolved connection configuration so pool-only URL options do not
+// break the migration connection.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	connConfig := pool.Config().ConnConfig
+	if connConfig == nil {
+		return errors.New("database pool has no connection configuration")
 	}
+	db := stdlib.OpenDB(*connConfig)
 	defer func() { _ = db.Close() }()
 
 	if err := db.PingContext(ctx); err != nil {

@@ -20,6 +20,54 @@
       "groupName": "Docker images",
       "groupSlug": "docker-images",
       "matchManagers": ["docker-compose", "dockerfile"]
+    },
+    {
+      "groupName": "Custom-managed tool versions",
+      "groupSlug": "custom-tool-versions",
+      "matchManagers": ["custom.regex"]
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update pinned golangci-lint version in Taskfile.yml",
+      "fileMatch": ["(^|/)Taskfile\\.yml$"],
+      "matchStrings": [
+        "GOLANGCI_LINT_VERSION: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "golangci/golangci-lint"
+    },
+    {
+      "customType": "regex",
+      "description": "Update pinned govulncheck version in Taskfile.yml",
+      "fileMatch": ["(^|/)Taskfile\\.yml$"],
+      "matchStrings": [
+        "GOVULNCHECK_VERSION: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "golang/vuln"
+    },
+    {
+      "customType": "regex",
+      "description": "Update pinned gitleaks version in Taskfile.yml",
+      "fileMatch": ["(^|/)Taskfile\\.yml$"],
+      "matchStrings": [
+        "GITLEAKS_VERSION: (?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "gitleaks/gitleaks"
+    },
+    {
+      "customType": "regex",
+      "description": "Update the newest PostgreSQL release in the CI test matrix",
+      "fileMatch": ["(^|/)\\.github/workflows/ci\\.yml$"],
+      "matchStrings": [
+        "postgres: \\[\"16\", \"(?<currentValue>[0-9]+)\"\\]"
+      ],
+      "datasourceTemplate": "docker",
+      "depNameTemplate": "postgres",
+      "versioningTemplate": "docker"
     }
   ]
 }

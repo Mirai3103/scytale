@@ -2,6 +2,7 @@
 package config
 
 import (
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -12,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -37,16 +41,14 @@ const (
 	minAuditRetentionDays     = 30
 	fileSuffix                = "_FILE"
 	envPrefix                 = "SCYTALE_"
-	postgresScheme            = "postgres"
-	postgresqlScheme          = "postgresql"
 	verifyFull                = "verify-full"
 )
 
-// Config is the validated server configuration. Sensitive values are kept
-// unexported in log output; callers must never print Config fields.
+// Config is the validated server configuration. Regardless of the #37
+// redacting type, callers must never log Config fields: they hold database
+// credentials and the bootstrap token in plain strings.
 type Config struct {
 	DatabaseURL        string
-	MigrateDatabaseURL string
 	PublicURL          *url.URL
 	BootstrapToken     string
 	CookieSecure       bool
@@ -163,7 +165,7 @@ func Parse(environ []string, readFile func(string) ([]byte, error)) (Config, []s
 		cfg.DatabaseURL = value
 		if strings.TrimSpace(value) == "" {
 			addProblem("%s is required", envDatabaseURL)
-		} else if parsed, valid := validateDatabaseURL(value); !valid {
+		} else if parsed, valid := parseDatabaseConfig(value); !valid {
 			addProblem("%s: must be a valid PostgreSQL connection URL", envDatabaseURL)
 		} else if warning := databaseURLWarning(envDatabaseURL, parsed); warning != "" {
 			warnings = append(warnings, warning)
@@ -172,16 +174,10 @@ func Parse(environ []string, readFile func(string) ([]byte, error)) (Config, []s
 		addProblem("%s is required", envDatabaseURL)
 	}
 
-	if value, ok := resolve(envMigrateDatabaseURL, true); ok {
-		if strings.TrimSpace(value) == "" {
-			addProblem("%s: must be a valid PostgreSQL connection URL", envMigrateDatabaseURL)
-		} else if parsed, valid := validateDatabaseURL(value); !valid {
-			addProblem("%s: must be a valid PostgreSQL connection URL", envMigrateDatabaseURL)
-		} else if warning := databaseURLWarning(envMigrateDatabaseURL, parsed); warning != "" {
-			warnings = append(warnings, warning)
-		}
-		cfg.MigrateDatabaseURL = value
-	}
+	// SCYTALE_MIGRATE_DATABASE_URL is intentionally not parsed here: the
+	// server does not use it, and the migrate command validates only its own
+	// settings. Keeping both spellings in knownNames avoids a false unknown
+	// warning.
 
 	if value, ok := resolve(envCookieSecure, false); ok {
 		parsed, err := strconv.ParseBool(value)
@@ -296,32 +292,61 @@ func present(values map[string]string, name string) bool {
 	return ok
 }
 
-func validateDatabaseURL(raw string) (*url.URL, bool) {
+func parseDatabaseConfig(raw string) (*pgxpool.Config, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, false
 	}
-	u, err := url.Parse(raw)
+	cfg, err := pgxpool.ParseConfig(raw)
 	if err != nil {
 		return nil, false
 	}
-	if u.Scheme != postgresScheme && u.Scheme != postgresqlScheme {
-		return nil, false
-	}
-	if u.Host == "" && u.Query().Get("host") == "" {
-		return nil, false
-	}
-	return u, true
+	return cfg, true
 }
 
-func databaseURLWarning(setting string, u *url.URL) string {
-	host := u.Hostname()
-	if host == "" || isLoopbackHost(host) {
-		return ""
+type connectionEndpoint struct {
+	host string
+	port uint16
+	tls  *tls.Config
+}
+
+func resolvedEndpoints(cfg *pgxpool.Config) []connectionEndpoint {
+	conn := cfg.ConnConfig
+	endpoints := []connectionEndpoint{{host: conn.Host, port: conn.Port, tls: conn.TLSConfig}}
+	for _, fallback := range conn.Fallbacks {
+		endpoints = append(endpoints, connectionEndpoint{
+			host: fallback.Host,
+			port: fallback.Port,
+			tls:  fallback.TLSConfig,
+		})
 	}
-	if u.Query().Get("sslmode") == verifyFull {
-		return ""
+	return endpoints
+}
+
+func databaseURLWarning(setting string, cfg *pgxpool.Config) string {
+	for _, endpoint := range resolvedEndpoints(cfg) {
+		if isLocalEndpoint(endpoint.host, endpoint.port) {
+			continue
+		}
+		if !isFullyVerified(endpoint.tls) {
+			return setting + ": remote database connection is not fully verified; set sslmode=" + verifyFull
+		}
 	}
-	return setting + ": remote database connection is not fully verified; set sslmode=" + verifyFull
+	return ""
+}
+
+func isLocalEndpoint(host string, port uint16) bool {
+	if host == "" {
+		return true
+	}
+	network, _ := pgconn.NetworkAddress(host, port)
+	if network == "unix" {
+		return true
+	}
+	return isLoopbackHost(host)
+}
+
+func isFullyVerified(tlsConfig *tls.Config) bool {
+	return tlsConfig != nil && !tlsConfig.InsecureSkipVerify && tlsConfig.ServerName != ""
 }
 
 func isLoopbackHost(host string) bool {
@@ -337,7 +362,7 @@ func isLoopbackHost(host string) bool {
 
 func validatePublicURL(raw string, cookieSecure bool) (*url.URL, string) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
 		return nil, "must be an absolute URL"
 	}
 	if u.User != nil {
@@ -384,7 +409,7 @@ func parseTrustedOrigins(raw string) ([]string, string) {
 	for i, part := range parts {
 		part = strings.TrimSpace(part)
 		u, err := url.Parse(part)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 			return nil, fmt.Sprintf("entry %d must be an origin", i+1)
 		}
 		origins = append(origins, u.Scheme+"://"+u.Host)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/testdb"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type lockedBuffer struct {
@@ -87,7 +89,7 @@ func TestServeListensBeforeMigratingThenBecomesReady(t *testing.T) {
 
 	migrationStarted := make(chan struct{})
 	releaseMigration := make(chan struct{})
-	migrate := func(ctx context.Context, _ string) error {
+	migrate := func(ctx context.Context, _ *pgxpool.Pool) error {
 		close(migrationStarted)
 		select {
 		case <-releaseMigration:
@@ -149,6 +151,25 @@ func TestServeListensBeforeMigratingThenBecomesReady(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
+	adminPool, err := postgres.Open(context.Background(), databaseURL)
+	if err != nil {
+		t.Fatalf("open admin pool: %v", err)
+	}
+	if _, err := adminPool.Exec(context.Background(), "DROP TABLE goose_db_version"); err != nil {
+		adminPool.Close()
+		t.Fatalf("break schema: %v", err)
+	}
+	adminPool.Close()
+
+	resp, err = http.Get(baseURL + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz after schema break: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /readyz after schema break = %d, want 503", resp.StatusCode)
+	}
+
 	signals <- syscall.SIGTERM
 	select {
 	case err := <-done:
@@ -171,15 +192,89 @@ func TestApplyStartupWithAutoMigrateOffRefusesOldSchema(t *testing.T) {
 
 	cfg := testConfig(t, databaseURL, "127.0.0.1:0")
 	cfg.AutoMigrate = false
-	err = applyStartup(ctx, cfg, pool, func(context.Context, string) error {
+	err = applyStartup(ctx, cfg, pool, func(context.Context, *pgxpool.Pool) error {
 		t.Error("migrate called with auto-migrate off")
 		return nil
 	})
 	if err == nil {
 		t.Fatal("applyStartup() error = nil, want old schema error")
 	}
-	if !strings.Contains(err.Error(), "scytale-server migrate") {
-		t.Errorf("error %q does not name the migrate command", err)
+	if !strings.Contains(err.Error(), "automatic migration is disabled") {
+		t.Errorf("error %q does not explain auto-migration is disabled", err)
+	}
+	if strings.Contains(err.Error(), "scytale-server migrate") {
+		t.Errorf("error %q names a migrate command that does not exist yet", err)
+	}
+}
+
+func TestRunLogsWarningsBeforeConfigurationError(t *testing.T) {
+	const marker = "WARNING-SECRET-MARKER"
+	t.Setenv("SCYTALE_DATABASE_URL", "")
+	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
+	t.Setenv("SCYTALE_COOKIE_SECURE", "false")
+	t.Setenv("SCYTALE_DATABSE_URL", marker)
+	t.Setenv("SCYTALE_MIGRATE_DATABASE_URL", marker)
+
+	var out bytes.Buffer
+	code := run(nil, &out)
+	if code != 1 {
+		t.Fatalf("run() = %d, want 1", code)
+	}
+	output := out.String()
+	if strings.Contains(output, marker) {
+		t.Errorf("output leaks setting value: %s", output)
+	}
+	var warnings []binaryLogEntry
+	var configError string
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		var entry binaryLogEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("log line is not JSON: %v (%s)", err, line)
+		}
+		switch entry.Msg {
+		case "configuration warning":
+			warnings = append(warnings, entry)
+		case "configuration error":
+			configError = entry.Error
+		}
+	}
+	if !strings.Contains(configError, "SCYTALE_DATABASE_URL is required") {
+		t.Errorf("configuration error = %q, want missing database URL", configError)
+	}
+	sawTypo := false
+	sawCookie := false
+	for _, warning := range warnings {
+		if strings.Contains(warning.Warning, "unknown setting SCYTALE_DATABSE_URL") {
+			sawTypo = true
+		}
+		if strings.Contains(warning.Warning, "SCYTALE_COOKIE_SECURE") {
+			sawCookie = true
+		}
+	}
+	if !sawTypo {
+		t.Errorf("warnings = %+v, want unknown typo warning", warnings)
+	}
+	if !sawCookie {
+		t.Errorf("warnings = %+v, want cookie-secure warning", warnings)
+	}
+}
+
+func TestRunRejectsUnexpectedArguments(t *testing.T) {
+	var out bytes.Buffer
+	code := run([]string{"migrate"}, &out)
+	if code == 0 {
+		t.Fatal("run() = 0 for unexpected arguments, want non-zero")
+	}
+	output := strings.TrimSpace(out.String())
+	var entry binaryLogEntry
+	if err := json.Unmarshal([]byte(output), &entry); err != nil {
+		t.Fatalf("argument error is not one JSON line: %v (%s)", err, output)
+	}
+	if !strings.Contains(entry.Msg, "unexpected arguments") {
+		t.Errorf("message = %q, want unexpected arguments", entry.Msg)
+	}
+	if strings.Contains(output, "migrate") {
+		t.Errorf("output echoes argument value: %s", output)
 	}
 }
 
@@ -200,7 +295,7 @@ func TestShutdownDrainsNewRequestsThenFinishesInflight(t *testing.T) {
 	mux.Handle("/", httpapi.NewHandler(logger, health))
 
 	listener := newLocalListener(t)
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
 	t.Cleanup(func() { _ = server.Close() })
@@ -297,7 +392,7 @@ func TestShutdownTimeoutStopsRequestsExceedingInflightBudget(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	listener := newLocalListener(t)
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -336,12 +431,18 @@ func TestShutdownTimeoutStopsRequestsExceedingInflightBudget(t *testing.T) {
 	}
 }
 
-func TestDefaultShutdownDurations(t *testing.T) {
+func TestDefaultShutdownAndHTTPTimeouts(t *testing.T) {
 	if drainPeriod != 5*time.Second {
 		t.Errorf("drainPeriod = %v, want 5s", drainPeriod)
 	}
 	if inflightTimeout != 20*time.Second {
 		t.Errorf("inflightTimeout = %v, want 20s", inflightTimeout)
+	}
+	if readHeaderTimeout <= 0 || readTimeout <= 0 || idleTimeout <= 0 {
+		t.Errorf("HTTP timeouts must be positive: header=%v read=%v idle=%v", readHeaderTimeout, readTimeout, idleTimeout)
+	}
+	if writeTimeout < inflightTimeout {
+		t.Errorf("writeTimeout = %v, want at least the %v in-flight budget", writeTimeout, inflightTimeout)
 	}
 }
 
@@ -360,6 +461,33 @@ type binaryLogEntry struct {
 	Msg     string `json:"msg"`
 	Address string `json:"address"`
 	Error   string `json:"error"`
+	Warning string `json:"warning"`
+}
+
+type runningServer struct {
+	cmd      *exec.Cmd
+	address  string
+	done     chan struct{}
+	waitErr  error
+	stopOnce sync.Once
+}
+
+func (s *runningServer) stop() {
+	s.stopOnce.Do(func() {
+		if s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		<-s.done
+	})
+}
+
+func (s *runningServer) wait(timeout time.Duration) (error, bool) {
+	select {
+	case <-s.done:
+		return s.waitErr, true
+	case <-time.After(timeout):
+		return nil, false
+	}
 }
 
 func buildServer(t *testing.T) string {
@@ -375,7 +503,7 @@ func buildServer(t *testing.T) string {
 	return bin
 }
 
-func startServer(t *testing.T, bin string) (address string, stop func()) {
+func startServer(t *testing.T, bin string) *runningServer {
 	t.Helper()
 	cmd := exec.Command(bin)
 	stderr, err := cmd.StderrPipe()
@@ -385,6 +513,13 @@ func startServer(t *testing.T, bin string) (address string, stop func()) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start server: %v", err)
 	}
+	srv := &runningServer{cmd: cmd, done: make(chan struct{})}
+	go func() {
+		srv.waitErr = cmd.Wait()
+		close(srv.done)
+	}()
+	t.Cleanup(srv.stop)
+
 	lines := make(chan string, 128)
 	go func() {
 		defer close(lines)
@@ -393,13 +528,6 @@ func startServer(t *testing.T, bin string) (address string, stop func()) {
 			lines <- scanner.Text()
 		}
 	}()
-	stop = func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-	}
-	t.Cleanup(stop)
 
 	deadline := time.After(15 * time.Second)
 	var addr string
@@ -428,7 +556,8 @@ func startServer(t *testing.T, bin string) (address string, stop func()) {
 		for range lines {
 		}
 	}()
-	return addr, stop
+	srv.address = addr
+	return srv
 }
 
 func TestBinaryStartsServesHealthAndValidatesConfiguration(t *testing.T) {
@@ -440,9 +569,9 @@ func TestBinaryStartsServesHealthAndValidatesConfiguration(t *testing.T) {
 		t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
 		t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
 
-		address, stop := startServer(t, bin)
-		defer stop()
-		baseURL := "http://" + address
+		srv := startServer(t, bin)
+		defer srv.stop()
+		baseURL := "http://" + srv.address
 		resp, err := http.Get(baseURL + "/livez")
 		if err != nil {
 			t.Fatalf("GET /livez: %v", err)
@@ -495,4 +624,62 @@ func TestBinaryStartsServesHealthAndValidatesConfiguration(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBinaryStopsGracefullyOnSIGTERM(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("real SIGTERM delivery is verified on Linux")
+	}
+	bin := buildServer(t)
+	databaseURL := testdb.EmptyURL(t)
+	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
+	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
+
+	srv := startServer(t, bin)
+	defer srv.stop()
+	baseURL := "http://" + srv.address
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	started := time.Now()
+	if err := srv.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		resp, err := client.Get(baseURL + "/readyz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("GET /readyz did not fail after SIGTERM; last error = %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	resp, err := client.Get(baseURL + "/livez")
+	if err != nil {
+		t.Fatalf("GET /livez during drain: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /livez during drain = %d, want 200 (new requests accepted)", resp.StatusCode)
+	}
+
+	waitErr, exited := srv.wait(15 * time.Second)
+	if !exited {
+		t.Fatal("server did not exit after SIGTERM")
+	}
+	if waitErr != nil {
+		t.Fatalf("server exit error = %v, want clean exit", waitErr)
+	}
+	if elapsed := time.Since(started); elapsed < 4*time.Second {
+		t.Errorf("server exited after %v, want the 5s drain period", elapsed)
+	}
+	if _, err := client.Get(baseURL + "/livez"); err == nil {
+		t.Error("server still accepting requests after exit")
+	}
 }

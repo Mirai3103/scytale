@@ -23,23 +23,31 @@ import (
 )
 
 const (
-	drainPeriod     = 5 * time.Second
-	inflightTimeout = 20 * time.Second
+	drainPeriod       = 5 * time.Second
+	inflightTimeout   = 20 * time.Second
+	readHeaderTimeout = 10 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = 30 * time.Second
+	idleTimeout       = 60 * time.Second
 )
 
 func main() {
-	os.Exit(run(os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stderr))
 }
 
-func run(output io.Writer) int {
-	cfg, warnings, err := config.Load()
-	if err != nil {
-		logging.New(output, slog.LevelError).Error("configuration error", slog.String("error", err.Error()))
-		return 1
+func run(args []string, output io.Writer) int {
+	if len(args) > 0 {
+		logging.New(output, slog.LevelError).Error("unexpected arguments: this version of scytale-server accepts no arguments")
+		return 2
 	}
+	cfg, warnings, err := config.Load()
 	logger := logging.New(output, cfg.LogLevel)
 	for _, warning := range warnings {
 		logger.Warn("configuration warning", slog.String("warning", warning))
+	}
+	if err != nil {
+		logger.Error("configuration error", slog.String("error", err.Error()))
+		return 1
 	}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
@@ -58,7 +66,7 @@ func serve(
 	cfg config.Config,
 	logger *slog.Logger,
 	signals <-chan os.Signal,
-	migrate func(context.Context, string) error,
+	migrate func(context.Context, *pgxpool.Pool) error,
 	drain, inflight time.Duration,
 ) error {
 	pool, err := postgres.Open(context.Background(), cfg.DatabaseURL)
@@ -87,7 +95,11 @@ func serve(
 	}
 	srv := &http.Server{
 		Handler:           httpapi.NewHandler(logger, health),
-		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
 	}
 	logger.Info("server starting",
 		slog.String("address", listener.Addr().String()),
@@ -167,10 +179,10 @@ func applyStartup(
 	ctx context.Context,
 	cfg config.Config,
 	pool *pgxpool.Pool,
-	migrate func(context.Context, string) error,
+	migrate func(context.Context, *pgxpool.Pool) error,
 ) error {
 	if cfg.AutoMigrate {
-		if err := migrate(ctx, cfg.DatabaseURL); err != nil {
+		if err := migrate(ctx, pool); err != nil {
 			return fmt.Errorf("migrate database: %w", err)
 		}
 	}
@@ -183,7 +195,7 @@ func applyStartup(
 	}
 	if !current {
 		if !cfg.AutoMigrate {
-			return errors.New("database schema is out of date; run `scytale-server migrate`")
+			return errors.New("database schema is out of date and automatic migration is disabled")
 		}
 		return errors.New("database schema is out of date after migration")
 	}
