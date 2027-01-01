@@ -13,7 +13,7 @@ Scytale v1 records **Audit Events** in PostgreSQL and makes five choices that ar
 - **Keeping Project events visible only inside the Project**: Preserves strict tier isolation, but deleting a Project would hide its whole history, including who deleted it.
 - **Retention editable in the UI, or per Organization**: More flexible, but a stolen admin account could shorten retention to erase its tracks, and mixed periods would rule out dropping whole partitions.
 - **Hash-chained events**: Detects direct database edits, but forces all writes into one order and proves little unless the hashes are stored outside the database.
-- **Optional event classes**: Infisical leaves permission denials off by default. With no switches, nobody can turn auditing off before acting.
+- **Optional event classes**: Lets operators reduce volume by switching off events such as permission denials, but anyone able to change the switch could turn auditing off before acting.
 
 ## Consequences
 
