@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:${SCYTALE_POSTGRES_TAG:-16}
+    environment:
+      POSTGRES_USER: scytale
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: scytale_test
+    ports:
+      - "127.0.0.1:${SCYTALE_TEST_DB_PORT:-55432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scytale -d scytale_test"]
+      interval: 2s
+      timeout: 2s
+      retries: 15

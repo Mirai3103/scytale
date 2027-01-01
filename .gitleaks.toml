@@ -1,0 +1,13 @@
+title = "Scytale secret scan configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Two known documentation examples in the bundled Go security skill"
+condition = "AND"
+paths = ['''^\.agents/skills/golang-security/references/secrets\.md$''']
+regexes = [
+  '''wJalrXUtnFEMI/K7MDENG''',
+  '''abc123-xyz789-secret-key''',
+]

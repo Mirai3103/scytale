@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go-checks:
+    name: go-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
+        with:
+          version: 3.55.0
+      - run: task tools
+      - run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - run: task check
+
+  go-test:
+    name: go-test (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "19"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: scytale
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: scytale_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U scytale -d scytale_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SCYTALE_TEST_DATABASE_URL: postgres://scytale:postgres@localhost:5432/scytale_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
+        with:
+          version: 3.55.0
+      - run: task test
+
+  secrets-scan:
+    name: secrets-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2
+        with:
+          version: 3.55.0
+      - run: task secrets-scan
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs:
+      - go-checks
+      - go-test
+      - secrets-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require every job to succeed
+        run: |
+          results=("${{ needs.go-checks.result }}" "${{ needs.go-test.result }}" "${{ needs.secrets-scan.result }}")
+          failed=0
+          for result in "${results[@]}"; do
+            if [ "$result" != "success" ]; then
+              echo "required job did not succeed: $result"
+              failed=1
+            fi
+          done
+          exit "$failed"
