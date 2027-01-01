@@ -461,6 +461,69 @@ func TestParseRetentionBoundary(t *testing.T) {
 	}
 }
 
+func TestConfigFormattingNeverPrintsSecrets(t *testing.T) {
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	database := (&url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword("scytale", markers.Password),
+		Host:     "localhost:5432",
+		Path:     "/scytale",
+		RawQuery: "sslmode=disable",
+	}).String()
+	cfg, _, err := parse(t, []string{
+		"SCYTALE_DATABASE_URL=" + database,
+		"SCYTALE_PUBLIC_URL=" + basePublic,
+		"SCYTALE_BOOTSTRAP_TOKEN=" + markers.Token,
+	})
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	for name, formatted := range map[string]string{
+		"%v":  fmt.Sprintf("%v", cfg),
+		"%+v": fmt.Sprintf("%+v", cfg),
+		"%#v": fmt.Sprintf("%#v", cfg),
+	} {
+		checker.Check(t, "formatted Config with "+name, formatted)
+		if !strings.Contains(formatted, redact.Redacted) {
+			t.Errorf("formatting Config with %s = %q, want %s", name, formatted, redact.Redacted)
+		}
+	}
+}
+
+func TestBootstrapTokenRequiredFollowsPublicURL(t *testing.T) {
+	tests := []struct {
+		name          string
+		publicURL     string
+		cookie        string
+		wantBootstrap bool
+	}{
+		{"https non-loopback", "https://scytale.example.com", "", true},
+		{"http non-loopback insecure", "http://scytale.example.com", "false", true},
+		{"http localhost", "http://localhost:8080", "", false},
+		{"http loopback IP", "http://127.0.0.1:8080", "", false},
+		{"http ipv6 loopback", "http://[::1]:8080", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := []string{
+				"SCYTALE_DATABASE_URL=" + baseDB,
+				"SCYTALE_PUBLIC_URL=" + tc.publicURL,
+			}
+			if tc.cookie != "" {
+				env = append(env, "SCYTALE_COOKIE_SECURE="+tc.cookie)
+			}
+			cfg, _, err := parse(t, env)
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if got := cfg.BootstrapTokenRequired(); got != tc.wantBootstrap {
+				t.Errorf("BootstrapTokenRequired() = %v, want %v", got, tc.wantBootstrap)
+			}
+		})
+	}
+}
+
 func TestTestDatabaseURLReadsEnvironment(t *testing.T) {
 	t.Setenv("SCYTALE_TEST_DATABASE_URL", "postgres://example/test")
 	if got := config.TestDatabaseURL(); got != "postgres://example/test" {
