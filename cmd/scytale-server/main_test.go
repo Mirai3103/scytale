@@ -292,7 +292,7 @@ func TestShutdownDrainsNewRequestsThenFinishesInflight(t *testing.T) {
 		<-releaseSlow
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	mux.Handle("/", httpapi.NewHandler(logger, health))
+	mux.Handle("/", httpapi.New(httpapi.Options{Logger: logger, Health: health, Instance: staticInstanceState(false)}))
 
 	listener := newLocalListener(t)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
@@ -444,6 +444,12 @@ func TestDefaultShutdownAndHTTPTimeouts(t *testing.T) {
 	if writeTimeout < inflightTimeout {
 		t.Errorf("writeTimeout = %v, want at least the %v in-flight budget", writeTimeout, inflightTimeout)
 	}
+}
+
+type staticInstanceState bool
+
+func (s staticInstanceState) Initialized(context.Context) (bool, error) {
+	return bool(s), nil
 }
 
 func newLocalListener(t *testing.T) net.Listener {
@@ -624,6 +630,66 @@ func TestBinaryStartsServesHealthAndValidatesConfiguration(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBinaryInstanceStatusFollowsStoredStateAndConfiguration(t *testing.T) {
+	bin := buildServer(t)
+	databaseURL := testdb.URL(t)
+	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
+
+	type statusBody struct {
+		Initialized            bool `json:"initialized"`
+		BootstrapTokenRequired bool `json:"bootstrap_token_required"`
+	}
+	readStatus := func(baseURL string) statusBody {
+		t.Helper()
+		resp, err := http.Get(baseURL + "/api/v1/instance/status")
+		if err != nil {
+			t.Fatalf("GET /api/v1/instance/status: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("GET /api/v1/instance/status = %d %s, want 200", resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		var status statusBody
+		if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+			t.Fatalf("decode status: %v", err)
+		}
+		return status
+	}
+
+	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
+	remote := startServer(t, bin)
+	baseURL := "http://" + remote.address
+	if got := readStatus(baseURL); got != (statusBody{Initialized: false, BootstrapTokenRequired: true}) {
+		t.Fatalf("fresh remote status = %+v, want uninitialized with bootstrap token required", got)
+	}
+
+	pool, err := postgres.Open(context.Background(), databaseURL)
+	if err != nil {
+		t.Fatalf("open admin pool: %v", err)
+	}
+	if _, err := pool.Exec(context.Background(), "UPDATE instance SET initialized_at = now()"); err != nil {
+		pool.Close()
+		t.Fatalf("claim Instance: %v", err)
+	}
+	pool.Close()
+	if got := readStatus(baseURL); got != (statusBody{Initialized: true, BootstrapTokenRequired: true}) {
+		t.Fatalf("claimed remote status = %+v, want initialized with bootstrap token required", got)
+	}
+	remote.stop()
+
+	t.Setenv("SCYTALE_PUBLIC_URL", "http://localhost:8080")
+	loopback := startServer(t, bin)
+	defer loopback.stop()
+	if got := readStatus("http://" + loopback.address); got != (statusBody{Initialized: true, BootstrapTokenRequired: false}) {
+		t.Fatalf("loopback status = %+v, want initialized without bootstrap token", got)
+	}
 }
 
 func TestBinaryStopsGracefullyOnSIGTERM(t *testing.T) {

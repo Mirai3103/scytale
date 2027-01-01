@@ -2,7 +2,9 @@ package config_test
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/config"
+	"github.com/Mirai3103/scytale/internal/redact"
+	"github.com/Mirai3103/scytale/internal/testleak"
 )
 
 const (
@@ -46,8 +50,8 @@ func TestParseDefaults(t *testing.T) {
 	if len(warnings) != 0 {
 		t.Fatalf("Parse() warnings = %v, want none", warnings)
 	}
-	if cfg.DatabaseURL != baseDB {
-		t.Errorf("DatabaseURL = %q, want base URL", cfg.DatabaseURL)
+	if cfg.DatabaseURL.Reveal() != baseDB {
+		t.Errorf("DatabaseURL = %q, want base URL", cfg.DatabaseURL.Reveal())
 	}
 	if cfg.PublicURL == nil || cfg.PublicURL.String() != basePublic {
 		t.Errorf("PublicURL = %v, want %s", cfg.PublicURL, basePublic)
@@ -73,7 +77,7 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.WebSessionMaxTTL != 30*24*time.Hour {
 		t.Errorf("WebSessionMaxTTL = %v, want 720h", cfg.WebSessionMaxTTL)
 	}
-	if cfg.BootstrapToken != "" {
+	if !cfg.BootstrapToken.IsEmpty() {
 		t.Errorf("optional values unexpectedly set: %+v", cfg)
 	}
 }
@@ -180,11 +184,11 @@ func TestParseFileVariants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
-	if cfg.DatabaseURL != baseDB {
-		t.Errorf("DatabaseURL = %q, want value from file with trailing newline trimmed", cfg.DatabaseURL)
+	if cfg.DatabaseURL.Reveal() != baseDB {
+		t.Errorf("DatabaseURL = %q, want value from file with trailing newline trimmed", cfg.DatabaseURL.Reveal())
 	}
-	if cfg.BootstrapToken != "file-token" {
-		t.Errorf("BootstrapToken = %q, want file-token", cfg.BootstrapToken)
+	if cfg.BootstrapToken.Reveal() != "file-token" {
+		t.Errorf("BootstrapToken = %q, want file-token", cfg.BootstrapToken.Reveal())
 	}
 	if len(warnings) != 0 {
 		t.Errorf("warnings = %v, want none", warnings)
@@ -216,7 +220,7 @@ func TestParseAcceptsPoolOnlyOptions(t *testing.T) {
 	if len(warnings) != 0 {
 		t.Fatalf("warnings = %v, want none", warnings)
 	}
-	if cfg.DatabaseURL == "" {
+	if cfg.DatabaseURL.IsEmpty() {
 		t.Fatal("DatabaseURL is empty")
 	}
 }
@@ -396,8 +400,8 @@ func TestParseValidValues(t *testing.T) {
 	if cfg.WebSessionIdleTTL != 24*time.Hour || cfg.WebSessionMaxTTL != 48*time.Hour {
 		t.Errorf("TTLs = %v/%v", cfg.WebSessionIdleTTL, cfg.WebSessionMaxTTL)
 	}
-	if cfg.BootstrapToken != "token" {
-		t.Errorf("BootstrapToken = %q", cfg.BootstrapToken)
+	if cfg.BootstrapToken.Reveal() != "token" {
+		t.Errorf("BootstrapToken = %q", cfg.BootstrapToken.Reveal())
 	}
 	if len(warnings) != 1 || !strings.Contains(warnings[0], "SCYTALE_COOKIE_SECURE") {
 		t.Errorf("warnings = %v, want only cookie warning", warnings)
@@ -454,6 +458,69 @@ func TestParseRetentionBoundary(t *testing.T) {
 	}
 	if cfg.AuditRetentionDays != 30 {
 		t.Errorf("AuditRetentionDays = %d, want 30", cfg.AuditRetentionDays)
+	}
+}
+
+func TestConfigFormattingNeverPrintsSecrets(t *testing.T) {
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	database := (&url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword("scytale", markers.Password),
+		Host:     "localhost:5432",
+		Path:     "/scytale",
+		RawQuery: "sslmode=disable",
+	}).String()
+	cfg, _, err := parse(t, []string{
+		"SCYTALE_DATABASE_URL=" + database,
+		"SCYTALE_PUBLIC_URL=" + basePublic,
+		"SCYTALE_BOOTSTRAP_TOKEN=" + markers.Token,
+	})
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	for name, formatted := range map[string]string{
+		"%v":  fmt.Sprintf("%v", cfg),
+		"%+v": fmt.Sprintf("%+v", cfg),
+		"%#v": fmt.Sprintf("%#v", cfg),
+	} {
+		checker.Check(t, "formatted Config with "+name, formatted)
+		if !strings.Contains(formatted, redact.Redacted) {
+			t.Errorf("formatting Config with %s = %q, want %s", name, formatted, redact.Redacted)
+		}
+	}
+}
+
+func TestBootstrapTokenRequiredFollowsPublicURL(t *testing.T) {
+	tests := []struct {
+		name          string
+		publicURL     string
+		cookie        string
+		wantBootstrap bool
+	}{
+		{"https non-loopback", "https://scytale.example.com", "", true},
+		{"http non-loopback insecure", "http://scytale.example.com", "false", true},
+		{"http localhost", "http://localhost:8080", "", false},
+		{"http loopback IP", "http://127.0.0.1:8080", "", false},
+		{"http ipv6 loopback", "http://[::1]:8080", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := []string{
+				"SCYTALE_DATABASE_URL=" + baseDB,
+				"SCYTALE_PUBLIC_URL=" + tc.publicURL,
+			}
+			if tc.cookie != "" {
+				env = append(env, "SCYTALE_COOKIE_SECURE="+tc.cookie)
+			}
+			cfg, _, err := parse(t, env)
+			if err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			if got := cfg.BootstrapTokenRequired(); got != tc.wantBootstrap {
+				t.Errorf("BootstrapTokenRequired() = %v, want %v", got, tc.wantBootstrap)
+			}
+		})
 	}
 }
 

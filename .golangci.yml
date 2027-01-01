@@ -60,6 +60,16 @@ linters:
               desc: "postgres must not import domain or HTTP modules"
             - pkg: "github.com/Mirai3103/scytale/internal/vault"
               desc: "postgres must not import domain or HTTP modules"
+        identity-is-domain:
+          list-mode: lax
+          files:
+            - "**/internal/identity/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/Mirai3103/scytale/internal/config"
+              desc: "identity must not import host configuration"
+            - pkg: "github.com/Mirai3103/scytale/internal/httpapi"
+              desc: "identity must not import the HTTP layer"
     forbidigo:
       analyze-types: true
       forbid:
@@ -67,6 +77,8 @@ linters:
           msg: "read environment variables only in internal/config"
         - pattern: '^syscall\.(Getenv|Setenv|Environ)$'
           msg: "read environment variables only in internal/config"
+        - pattern: '^huma\.Register$'
+          msg: "call huma.Register only inside register() in internal/httpapi/operations.go"
   exclusions:
     rules:
       - path: '^internal/config/'

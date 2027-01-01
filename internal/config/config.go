@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/redact"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -44,13 +45,12 @@ const (
 	verifyFull                = "verify-full"
 )
 
-// Config is the validated server configuration. Regardless of the #37
-// redacting type, callers must never log Config fields: they hold database
-// credentials and the bootstrap token in plain strings.
+// Config is the validated server configuration. Secret settings use
+// redact.Value so formatting or logging a Config never prints them.
 type Config struct {
-	DatabaseURL        string
+	DatabaseURL        redact.Value
 	PublicURL          *url.URL
-	BootstrapToken     string
+	BootstrapToken     redact.Value
 	CookieSecure       bool
 	TrustedProxies     []netip.Prefix
 	TrustedOrigins     []string
@@ -60,6 +60,15 @@ type Config struct {
 	LogLevel           slog.Level
 	WebSessionIdleTTL  time.Duration
 	WebSessionMaxTTL   time.Duration
+}
+
+// BootstrapTokenRequired reports whether browser setup requires a bootstrap
+// token. A token is required unless the public URL is a loopback address.
+func (c Config) BootstrapTokenRequired() bool {
+	if c.PublicURL == nil {
+		return false
+	}
+	return !isLoopbackHost(c.PublicURL.Hostname())
 }
 
 // ConfigError lists every configuration problem found in one run. Messages
@@ -162,7 +171,7 @@ func Parse(environ []string, readFile func(string) ([]byte, error)) (Config, []s
 
 	value, ok := resolve(envDatabaseURL, true)
 	if ok {
-		cfg.DatabaseURL = value
+		cfg.DatabaseURL = redact.New(value)
 		if strings.TrimSpace(value) == "" {
 			addProblem("%s is required", envDatabaseURL)
 		} else if parsed, valid := parseDatabaseConfig(value); !valid {
@@ -204,7 +213,7 @@ func Parse(environ []string, readFile func(string) ([]byte, error)) (Config, []s
 	}
 
 	if value, ok := resolve(envBootstrapToken, true); ok {
-		cfg.BootstrapToken = value
+		cfg.BootstrapToken = redact.New(value)
 	}
 
 	if value, ok := resolve(envTrustedProxies, false); ok {

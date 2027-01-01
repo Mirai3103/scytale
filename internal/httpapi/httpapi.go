@@ -6,16 +6,25 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
+	"runtime/debug"
+	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
 )
 
 const (
 	requestIDHeader  = "X-Request-Id"
 	readyCheckBudget = 2 * time.Second
+	apiTitle         = "Scytale API"
+	apiVersion       = "v1"
 )
 
 // Health tracks startup, shutdown and the live dependency check behind
@@ -59,29 +68,76 @@ func (h *Health) Ready(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// NewHandler returns the public HTTP handler for the server.
-func NewHandler(logger *slog.Logger, health *Health) http.Handler {
+// InstanceState reports whether the stored Instance has been claimed.
+type InstanceState interface {
+	Initialized(ctx context.Context) (bool, error)
+}
+
+// Options configures the public HTTP API.
+type Options struct {
+	// Logger receives request logs and internal error logs. Nil disables logging.
+	Logger *slog.Logger
+
+	// Health answers /livez and /readyz. Nil creates a health state that is
+	// never ready.
+	Health *Health
+
+	// Instance answers the stored Instance state for /api/v1/instance/status.
+	// It is required.
+	Instance InstanceState
+
+	// BootstrapTokenRequired reports whether browser setup requires a
+	// bootstrap token under the current configuration.
+	BootstrapTokenRequired bool
+}
+
+// API is the complete HTTP surface: health endpoints, versioned operations and
+// the generated OpenAPI specification.
+type API struct {
+	huma       huma.API
+	handler    http.Handler
+	logger     *slog.Logger
+	operations []OperationInfo
+}
+
+// New builds the API and registers every operation.
+func New(opts Options) *API {
+	if opts.Instance == nil {
+		panic("httpapi: Options.Instance is required")
+	}
+	if opts.Health == nil {
+		opts.Health = NewHealth(nil)
+	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), readyCheckBudget)
-		defer cancel()
-		ready, err := health.Ready(ctx)
-		if err != nil && logger != nil {
-			logger.Warn("readiness check failed",
-				slog.String("request_id", requestIDFromContext(r.Context())),
-				slog.String("error", err.Error()),
-			)
-		}
-		if ready {
-			w.WriteHeader(http.StatusOK)
+	api := &API{
+		huma:   humago.New(mux, apiConfig()),
+		logger: opts.Logger,
+	}
+	mux.HandleFunc("/", api.fallback)
+	registerHealth(api, opts.Health)
+	registerInstanceStatus(api, opts.Instance, opts.BootstrapTokenRequired)
+
+	routes := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// ServeMux redirects non-canonical paths with an HTML page that repeats
+		// the request query, so send them straight to the RFC 9457 fallback.
+		if !isCanonicalPath(r.URL.Path) {
+			api.fallback(w, r)
 			return
 		}
-		w.WriteHeader(http.StatusServiceUnavailable)
+		mux.ServeHTTP(w, r)
 	})
-	return withRequestObservability(logger, mux)
+	api.handler = api.withRequestObservability(routes)
+	return api
+}
+
+// ServeHTTP implements http.Handler.
+func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.handler.ServeHTTP(w, r)
+}
+
+// OpenAPI returns the generated OpenAPI document.
+func (a *API) OpenAPI() *huma.OpenAPI {
+	return a.huma.OpenAPI()
 }
 
 type requestIDKey struct{}
@@ -91,7 +147,7 @@ func requestIDFromContext(ctx context.Context) string {
 	return id
 }
 
-func withRequestObservability(logger *slog.Logger, next http.Handler) http.Handler {
+func (a *API) withRequestObservability(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := newRequestID()
@@ -99,19 +155,117 @@ func withRequestObservability(logger *slog.Logger, next http.Handler) http.Handl
 		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		recorder.Header().Set(requestIDHeader, id)
 		recorder.Header().Set("Cache-Control", "no-store")
+		route := a.routeLabel(r.Method, r.URL.Path)
 
-		next.ServeHTTP(recorder, r.WithContext(ctx))
-
-		if logger != nil {
-			logger.InfoContext(ctx, "request",
-				slog.String("request_id", id),
-				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
-				slog.Int("status", recorder.status),
-				slog.Int64("duration_ms", time.Since(start).Milliseconds()),
-			)
+		logRequest := func() {
+			if a.logger != nil {
+				a.logger.InfoContext(ctx, "request",
+					slog.String("request_id", id),
+					slog.String("method", r.Method),
+					slog.String("route", route),
+					slog.Int("status", recorder.status),
+					slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+				)
+			}
 		}
+
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				logRequest()
+				return
+			}
+			if abort, ok := recovered.(error); ok && errors.Is(abort, http.ErrAbortHandler) {
+				panic(http.ErrAbortHandler)
+			}
+			if a.logger != nil {
+				// Never log the panic value: it may contain submitted input.
+				a.logger.ErrorContext(ctx, "handler panic",
+					slog.String("request_id", id),
+					slog.String("method", r.Method),
+					slog.String("route", route),
+					slog.String("stack", string(debug.Stack())),
+				)
+			}
+			if !recorder.wrote {
+				problem := newProblem(http.StatusInternalServerError)
+				problem.RequestID = id
+				writeProblem(recorder, problem)
+				_ = http.NewResponseController(recorder).Flush()
+			}
+			logRequest()
+			panic(http.ErrAbortHandler)
+		}()
+
+		if r.ContentLength > maxRequestBodyBytes {
+			problem := newProblem(http.StatusRequestEntityTooLarge)
+			problem.RequestID = id
+			writeProblem(recorder, problem)
+			return
+		}
+		if r.Body != nil {
+			// Huma stops reading at maxRequestBodyBytes+1 and reports 413, so the
+			// reader allows one byte more than the public limit.
+			r.Body = http.MaxBytesReader(recorder, r.Body, maxRequestBodyBytes+humaBodyLimitOverhead)
+		}
+		next.ServeHTTP(recorder, r.WithContext(ctx))
 	})
+}
+
+// isCanonicalPath matches net/http ServeMux path cleaning: a path is canonical
+// when it has no empty, "." or ".." segments, keeping a trailing slash.
+func isCanonicalPath(requestPath string) bool {
+	if requestPath == "" || !strings.HasPrefix(requestPath, "/") {
+		return false
+	}
+	clean := path.Clean(requestPath)
+	if strings.HasSuffix(requestPath, "/") && clean != "/" {
+		clean += "/"
+	}
+	return clean == requestPath
+}
+
+// routeLabel returns the matched route pattern, or "unmatched". Logs use this
+// instead of the raw request path so a marker in a URL path cannot reach logs.
+func (a *API) routeLabel(method, requestPath string) string {
+	var matched string
+	for _, info := range a.operations {
+		if !pathMatches(info.Path, requestPath) {
+			continue
+		}
+		if info.Method == method {
+			return info.Path
+		}
+		if matched == "" {
+			matched = info.Path
+		}
+	}
+	if matched != "" {
+		return matched
+	}
+	return "unmatched"
+}
+
+// pathMatches reports whether requestPath matches an OpenAPI path pattern.
+// A "{name}" segment matches exactly one non-empty segment.
+func pathMatches(pattern, requestPath string) bool {
+	patternSegments := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
+	pathSegments := strings.Split(strings.TrimPrefix(requestPath, "/"), "/")
+	if len(patternSegments) != len(pathSegments) {
+		return false
+	}
+	for i, segment := range patternSegments {
+		if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
+			if pathSegments[i] == "" {
+				return false
+			}
+			continue
+		}
+		if segment != pathSegments[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func newRequestID() string {
