@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -145,11 +146,21 @@ type BootstrapConfig struct {
 	DatabaseURL redact.Value
 	LogLevel    slog.Level
 	// Password is the password read from SCYTALE_BOOTSTRAP_PASSWORD or
-	// SCYTALE_BOOTSTRAP_PASSWORD_FILE. PasswordSet reports whether either
-	// setting was given, so an explicitly empty value is still a chosen source.
-	Password    redact.Value
-	PasswordSet bool
+	// SCYTALE_BOOTSTRAP_PASSWORD_FILE.
+	Password redact.Value
+	// PasswordSetting names the environment setting that supplied Password
+	// (SCYTALE_BOOTSTRAP_PASSWORD or SCYTALE_BOOTSTRAP_PASSWORD_FILE), or is
+	// empty when neither was set. Naming the actual setting lets conflict errors
+	// point at the one the operator used; an explicitly empty value is still a
+	// chosen source.
+	PasswordSetting string
 }
+
+// maxBootstrapFileBytes caps how much of a file named by a bootstrap setting is
+// read. A valid password is at most 128 runes of 4 UTF-8 bytes each plus a line
+// ending; the cap leaves headroom and makes oversized password files fail
+// password validation as too long instead of reading an unbounded file.
+const maxBootstrapFileBytes = 4096
 
 // LoadServer reads the server configuration from the process environment.
 func LoadServer() (Config, []string, error) {
@@ -157,9 +168,22 @@ func LoadServer() (Config, []string, error) {
 }
 
 // LoadBootstrap reads the bootstrap command configuration from the process
-// environment.
+// environment. Files named by bootstrap settings are read through a bounded
+// reader so a huge password or database URL file cannot exhaust memory.
 func LoadBootstrap() (BootstrapConfig, []string, error) {
-	return ParseBootstrap(os.Environ(), os.ReadFile)
+	return ParseBootstrap(os.Environ(), readBootstrapFile)
+}
+
+// readBootstrapFile reads a file named by a bootstrap setting, keeping at most
+// maxBootstrapFileBytes+1 bytes. The extra byte lets callers tell an oversized
+// file from one exactly at the cap.
+func readBootstrapFile(path string) ([]byte, error) {
+	file, err := os.Open(path) //nolint:gosec // opens the operator-supplied bootstrap setting file read-only
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	return io.ReadAll(io.LimitReader(file, maxBootstrapFileBytes+1))
 }
 
 // LoadMigrate reads the migrate command configuration from the process
@@ -526,14 +550,17 @@ func ParseBootstrap(environ []string, readFile func(string) ([]byte, error)) (Bo
 		env.addProblem("%s: set either %s or %s, not both", envBootstrapPassword, envBootstrapPassword, envBootstrapPassword+fileSuffix)
 	case hasDirect:
 		cfg.Password = redact.New(direct)
-		cfg.PasswordSet = true
+		cfg.PasswordSetting = envBootstrapPassword
 	case hasFile:
 		data, err := env.readFile(filePath)
 		if err != nil {
 			env.addProblem("%s: cannot read the file named by %s", envBootstrapPassword+fileSuffix, envBootstrapPassword+fileSuffix)
 		} else {
-			cfg.Password = redact.New(TrimLineEnding(string(data)))
-			cfg.PasswordSet = true
+			if len(data) > maxBootstrapFileBytes+1 {
+				data = data[:maxBootstrapFileBytes+1]
+			}
+			cfg.Password = redact.New(trimLineEnding(string(data)))
+			cfg.PasswordSetting = envBootstrapPassword + fileSuffix
 		}
 	}
 
@@ -553,10 +580,10 @@ func ParseBootstrap(environ []string, readFile func(string) ([]byte, error)) (Bo
 	return cfg, warnings, nil
 }
 
-// TrimLineEnding removes at most one trailing line ending ("\r\n" or "\n")
+// trimLineEnding removes at most one trailing line ending ("\r\n" or "\n")
 // from input read for a password. It never trims spaces or any other
 // character, so a password keeps leading and trailing whitespace exactly.
-func TrimLineEnding(value string) string {
+func trimLineEnding(value string) string {
 	switch {
 	case strings.HasSuffix(value, "\r\n"):
 		return strings.TrimSuffix(value, "\r\n")

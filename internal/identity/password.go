@@ -39,6 +39,12 @@ var (
 // 12-128 Unicode characters with no control characters. Surrounding whitespace
 // is part of the password and is never trimmed.
 func ValidatePassword(password string) error {
+	// A valid password is at most PasswordMaxLength runes of at most 4 UTF-8
+	// bytes each. Checking the byte length first makes an oversized input
+	// deterministically TooLong even when a bounded read cut it mid-sequence.
+	if len(password) > PasswordMaxLength*utf8.UTFMax {
+		return ErrPasswordTooLong
+	}
 	if !utf8.ValidString(password) {
 		return ErrPasswordInvalidUTF8
 	}
@@ -57,14 +63,15 @@ func ValidatePassword(password string) error {
 	return nil
 }
 
-// HashPassword validates password and returns its Argon2id hash in PHC string
+// hashPassword validates password and returns its Argon2id hash in PHC string
 // format:
 //
 //	$argon2id$v=19$m=65536,t=2,p=1$<salt>$<hash>
 //
 // The salt is 16 random bytes and the key 32 bytes, both in unpadded standard
-// base64 (PHC B64). The password is hashed exactly as given.
-func HashPassword(password string) (string, error) {
+// base64 (PHC B64). The password is hashed exactly as given. It stays
+// unexported until the sign-in flow adds its concurrency limiter and context.
+func hashPassword(password string) (string, error) {
 	if err := ValidatePassword(password); err != nil {
 		return "", err
 	}

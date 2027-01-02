@@ -1,5 +1,5 @@
 -- +goose Up
--- users are Instance-wide accounts. email is stored normalized (trimmed and
+-- Users are Instance-wide. email is stored normalized (trimmed and
 -- lowercased); the unique index on lower(email) enforces uniqueness across the
 -- Instance. is_instance_admin marks Users who may manage Instance settings and
 -- Organizations. password_hash holds an Argon2id PHC string; the CHECK pins
@@ -15,7 +15,11 @@ CREATE TABLE users (
         AND email !~ '[[:space:][:cntrl:]]'
         AND email ~ '^[^@]+@[^@]+$'
     ),
-    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
+    name text NOT NULL CHECK (
+        char_length(name) BETWEEN 1 AND 64
+        AND name !~ '[[:cntrl:]]'
+        AND btrim(name) <> ''
+    ),
     password_hash text NOT NULL CHECK (password_hash LIKE '$argon2id$v=%'),
     is_instance_admin boolean NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()

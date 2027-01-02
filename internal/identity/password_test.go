@@ -1,4 +1,4 @@
-package identity_test
+package identity
 
 import (
 	"encoding/base64"
@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Mirai3103/scytale/internal/identity"
 	"golang.org/x/crypto/argon2"
 )
 
@@ -19,21 +18,21 @@ func TestValidatePasswordRules(t *testing.T) {
 		{name: "twelve ASCII characters", password: "abcdefghijkl"},
 		{name: "twelve multi-byte characters", password: strings.Repeat("é", 12)},
 		{name: "128 characters", password: strings.Repeat("a", 128)},
-		{name: "129 characters", password: strings.Repeat("a", 129), want: identity.ErrPasswordTooLong},
-		{name: "eleven characters", password: "abcdefghijk", want: identity.ErrPasswordTooShort},
-		{name: "empty", password: "", want: identity.ErrPasswordTooShort},
-		{name: "newline", password: "abcdefghijkl\n", want: identity.ErrPasswordControlCharacter},
-		{name: "tab", password: "abc\tdefghijkl", want: identity.ErrPasswordControlCharacter},
-		{name: "NUL", password: "abcdefg\x00hijkl", want: identity.ErrPasswordControlCharacter},
-		{name: "DEL", password: "abcdefg\x7fhijkl", want: identity.ErrPasswordControlCharacter},
-		{name: "C1 control", password: "abcdefg\u0085hijkl", want: identity.ErrPasswordControlCharacter},
-		{name: "invalid UTF-8", password: "abcdefghij" + string([]byte{0xff, 0xff}), want: identity.ErrPasswordInvalidUTF8},
+		{name: "129 characters", password: strings.Repeat("a", 129), want: ErrPasswordTooLong},
+		{name: "eleven characters", password: "abcdefghijk", want: ErrPasswordTooShort},
+		{name: "empty", password: "", want: ErrPasswordTooShort},
+		{name: "newline", password: "abcdefghijkl\n", want: ErrPasswordControlCharacter},
+		{name: "tab", password: "abc\tdefghijkl", want: ErrPasswordControlCharacter},
+		{name: "NUL", password: "abcdefg\x00hijkl", want: ErrPasswordControlCharacter},
+		{name: "DEL", password: "abcdefg\x7fhijkl", want: ErrPasswordControlCharacter},
+		{name: "C1 control", password: "abcdefg\u0085hijkl", want: ErrPasswordControlCharacter},
+		{name: "invalid UTF-8", password: "abcdefghij" + string([]byte{0xff, 0xff}), want: ErrPasswordInvalidUTF8},
 		{name: "spaces around are kept", password: "  abcdefgh  "},
-		{name: "ten characters with spaces is too short", password: "  abcdefgh", want: identity.ErrPasswordTooShort},
+		{name: "ten characters with spaces is too short", password: "  abcdefgh", want: ErrPasswordTooShort},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := identity.ValidatePassword(tc.password)
+			err := ValidatePassword(tc.password)
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("ValidatePassword() error = %v, want nil", err)
@@ -61,7 +60,7 @@ func TestPasswordRuleErrorsNameTheRule(t *testing.T) {
 		{"abcdefghij" + string([]byte{0xff, 0xff}), "UTF-8"},
 	}
 	for _, tc := range cases {
-		err := identity.ValidatePassword(tc.password)
+		err := ValidatePassword(tc.password)
 		if err == nil {
 			t.Fatalf("ValidatePassword(%q) error = nil, want a rule error", tc.password)
 		}
@@ -103,9 +102,9 @@ func decodePHC(t *testing.T, encoded string) (salt, key []byte) {
 
 func TestHashPasswordStoresArgon2idPHCWithSpecParameters(t *testing.T) {
 	const password = "correct horse battery staple"
-	encoded, err := identity.HashPassword(password)
+	encoded, err := hashPassword(password)
 	if err != nil {
-		t.Fatalf("HashPassword() error = %v", err)
+		t.Fatalf("hashPassword() error = %v", err)
 	}
 	salt, key := decodePHC(t, encoded)
 	derived := argon2.IDKey([]byte(password), salt, 2, 64*1024, 1, 32)
@@ -113,9 +112,9 @@ func TestHashPasswordStoresArgon2idPHCWithSpecParameters(t *testing.T) {
 		t.Error("stored hash is not the Argon2id derivation of the password with m=64 MiB, t=2, p=1")
 	}
 
-	other, err := identity.HashPassword(password)
+	other, err := hashPassword(password)
 	if err != nil {
-		t.Fatalf("HashPassword() second call error = %v", err)
+		t.Fatalf("hashPassword() second call error = %v", err)
 	}
 	if other == encoded {
 		t.Error("two hashes of the same password are identical; want a fresh random salt each time")
@@ -124,9 +123,9 @@ func TestHashPasswordStoresArgon2idPHCWithSpecParameters(t *testing.T) {
 
 func TestHashPasswordNeverTrimsThePassword(t *testing.T) {
 	const password = "  padded password kept  "
-	encoded, err := identity.HashPassword(password)
+	encoded, err := hashPassword(password)
 	if err != nil {
-		t.Fatalf("HashPassword() error = %v", err)
+		t.Fatalf("hashPassword() error = %v", err)
 	}
 	salt, key := decodePHC(t, encoded)
 	if string(argon2.IDKey([]byte(password), salt, 2, 64*1024, 1, 32)) != string(key) {
@@ -138,27 +137,27 @@ func TestHashPasswordNeverTrimsThePassword(t *testing.T) {
 }
 
 func TestHashPasswordRejectsAPasswordBreakingTheRules(t *testing.T) {
-	if _, err := identity.HashPassword("too short"); !errors.Is(err, identity.ErrPasswordTooShort) {
-		t.Fatalf("HashPassword() error = %v, want ErrPasswordTooShort", err)
+	if _, err := hashPassword("too short"); !errors.Is(err, ErrPasswordTooShort) {
+		t.Fatalf("hashPassword() error = %v, want ErrPasswordTooShort", err)
 	}
 }
 
 func TestHashPasswordUsesRandomSalt(t *testing.T) {
 	const password = "a long enough password"
-	first, err := identity.HashPassword(password)
+	first, err := hashPassword(password)
 	if err != nil {
-		t.Fatalf("HashPassword() error = %v", err)
+		t.Fatalf("hashPassword() error = %v", err)
 	}
 	salt1, _ := decodePHC(t, first)
 	seen := map[string]bool{string(salt1): true}
 	for range 4 {
-		encoded, err := identity.HashPassword(password)
+		encoded, err := hashPassword(password)
 		if err != nil {
-			t.Fatalf("HashPassword() error = %v", err)
+			t.Fatalf("hashPassword() error = %v", err)
 		}
 		salt, _ := decodePHC(t, encoded)
 		if seen[string(salt)] {
-			t.Fatal("HashPassword() repeated a salt")
+			t.Fatal("hashPassword() repeated a salt")
 		}
 		seen[string(salt)] = true
 	}

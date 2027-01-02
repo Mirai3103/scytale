@@ -9,10 +9,11 @@ import (
 	"github.com/Mirai3103/scytale/internal/tenancy/internal/db"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// Organization is a newly created tenant.
+// Organization identifies one created Organization.
 type Organization struct {
 	ID   string
 	Slug string
@@ -49,6 +50,9 @@ func (s *Service) CreateOrganization(ctx context.Context, tx pgx.Tx, in CreateOr
 		Slug: slug,
 		Name: in.Name,
 	}); err != nil {
+		if isUniqueViolation(err, "organizations_slug_unique") {
+			return Organization{}, ErrSlugInUse
+		}
 		return Organization{}, fmt.Errorf("insert organization: %w", err)
 	}
 	for _, role := range builtInRoles {
@@ -81,20 +85,20 @@ func (s *Service) CreateOrganization(ctx context.Context, tx pgx.Tx, in CreateOr
 	return Organization{ID: orgID.String(), Slug: slug, Name: in.Name}, nil
 }
 
-// AddMemberInput describes one Organization Membership to create.
-type AddMemberInput struct {
+// CreateMembershipInput describes one Organization Membership to create.
+type CreateMembershipInput struct {
 	OrganizationID string
 	UserID         string
 	RoleSlugs      []string
 }
 
-// AddMember creates a Membership for UserID in OrganizationID and links each
-// RoleSlugs Role of that Organization inside tx. A Membership holds one or
+// CreateMembership creates a Membership for UserID in OrganizationID and links
+// each RoleSlugs Role of that Organization inside tx. A Membership holds one or
 // more Roles; every Role must belong to the same Organization (the composite
 // foreign keys enforce this in PostgreSQL). It returns the Membership ID.
-func (s *Service) AddMember(ctx context.Context, tx pgx.Tx, in AddMemberInput) (string, error) {
+func (s *Service) CreateMembership(ctx context.Context, tx pgx.Tx, in CreateMembershipInput) (string, error) {
 	if tx == nil {
-		return "", errors.New("tenancy: AddMember requires a transaction")
+		return "", errors.New("tenancy: CreateMembership requires a transaction")
 	}
 	if len(in.RoleSlugs) == 0 {
 		return "", ErrMembershipRolesRequired
@@ -149,4 +153,9 @@ func (s *Service) AddMember(ctx context.Context, tx pgx.Tx, in AddMemberInput) (
 		}
 	}
 	return membershipID.String(), nil
+}
+
+func isUniqueViolation(err error, constraint string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == constraint
 }

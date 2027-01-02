@@ -52,7 +52,7 @@ func runRegisteredCase(t *testing.T, eventType audit.EventType, entry auditest.E
 			return fmt.Errorf("setup for %s failed before Audit Event inserts were forced to fail: %w", eventType, err)
 		}
 	}
-	auditest.ForceInsertFailure(t, pool)
+	auditest.ForceInsertFailure(t, pool, eventType)
 	if err := entry.Run(ctx, env); err == nil {
 		return fmt.Errorf("%s: change succeeded although the audit insert was forced to fail; want the change to fail closed", eventType)
 	}
@@ -151,6 +151,64 @@ func TestAuditedChangeFailureSuiteSetupErrorFailsInsteadOfCountingAsRollback(t *
 	}
 	if verifyCalled {
 		t.Error("Verify was called after Setup failed")
+	}
+}
+
+// TestForceInsertFailureOnlyFailsTheChosenEvent proves the failure trigger is
+// scoped to one Audit Event type: a producer that writes another type first
+// (bootstrap writes organization.created before instance.bootstrapped) still
+// reaches the event under test, and only that insert fails.
+func TestForceInsertFailureOnlyFailsTheChosenEvent(t *testing.T) {
+	ctx := context.Background()
+	databaseURL := testdb.URL(t)
+	pool := openPool(t, databaseURL)
+	if err := audit.New(pool, audit.Options{}).EnsurePartitions(ctx); err != nil {
+		t.Fatalf("ensure partitions: %v", err)
+	}
+	auditest.ForceInsertFailure(t, pool, audit.TypeInstanceBootstrapped)
+	service := audit.New(pool, audit.Options{})
+
+	organizationID := "0192f3a4-5b6c-7d8e-9f00-112233445566"
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin organization transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := service.WriteChange(ctx, tx, audit.OrganizationCreated{
+		Snapshot: audit.Snapshot{
+			Outcome: audit.OutcomeSuccess,
+			Scope:   audit.Scope{Kind: audit.ScopeInstance},
+			Actor:   audit.Actor{Kind: audit.ActorServerOperator},
+			Target:  audit.Target{ID: organizationID, Name: "Acme Corp"},
+		},
+		Slug: "acme-corp",
+	}); err != nil {
+		t.Fatalf("organization.created insert should not be forced to fail: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit organization.created: %v", err)
+	}
+
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin bootstrap transaction: %v", err)
+	}
+	defer func() { _ = tx2.Rollback(ctx) }()
+	err = service.WriteChange(ctx, tx2, audit.InstanceBootstrapped{
+		Snapshot: audit.Snapshot{
+			Outcome: audit.OutcomeSuccess,
+			Scope:   audit.Scope{Kind: audit.ScopeInstance},
+			Actor:   audit.Actor{Kind: audit.ActorServerOperator},
+		},
+	})
+	if err == nil {
+		t.Fatal("instance.bootstrapped insert succeeded, want the forced failure")
+	}
+	if !strings.Contains(err.Error(), string(audit.TypeInstanceBootstrapped)) {
+		t.Fatalf("instance.bootstrapped error = %v, want the forced failure naming the event type", err)
+	}
+	if rows := testaudit.Rows(t, pool); len(rows) != 1 || rows[0].EventType != string(audit.TypeOrganizationCreated) {
+		t.Fatalf("audit rows = %+v, want only the organization.created row", rows)
 	}
 }
 

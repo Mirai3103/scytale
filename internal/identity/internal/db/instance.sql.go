@@ -7,22 +7,29 @@ package db
 
 import (
 	"context"
-
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const claimInstance = `-- name: ClaimInstance :one
-UPDATE instance
-SET initialized_at = now()
-WHERE initialized_at IS NULL
-RETURNING id
+WITH claimed AS (
+    UPDATE instance
+    SET initialized_at = now()
+    WHERE initialized_at IS NULL
+    RETURNING id
+)
+SELECT EXISTS (SELECT 1 FROM instance) AS instance_exists,
+       EXISTS (SELECT 1 FROM claimed) AS claimed
 `
 
-func (q *Queries) ClaimInstance(ctx context.Context) (pgtype.UUID, error) {
+type ClaimInstanceRow struct {
+	InstanceExists bool
+	Claimed        bool
+}
+
+func (q *Queries) ClaimInstance(ctx context.Context) (ClaimInstanceRow, error) {
 	row := q.db.QueryRow(ctx, claimInstance)
-	var id pgtype.UUID
-	err := row.Scan(&id)
-	return id, err
+	var i ClaimInstanceRow
+	err := row.Scan(&i.InstanceExists, &i.Claimed)
+	return i, err
 }
 
 const instanceInitialized = `-- name: InstanceInitialized :one

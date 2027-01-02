@@ -1,89 +1,80 @@
-//go:build !windows
+//go:build unix
 
 package main
 
 import (
-	"bytes"
+	"context"
+	"errors"
+	"os"
 	"os/exec"
-	"strings"
 	"sync"
-	"testing"
-	"time"
 
 	"github.com/creack/pty"
-
-	"github.com/Mirai3103/scytale/internal/testdb"
 )
 
-func TestBinaryBootstrapReadsPasswordFromPrompt(t *testing.T) {
-	bin := buildServer(t)
-	databaseURL := testdb.URL(t)
-	const password = "prompted bootstrap password"
+// unixPromptSession runs the bootstrap binary under a Unix pseudo-terminal.
+type unixPromptSession struct {
+	cmd       *exec.Cmd
+	terminal  *os.File
+	exitCh    chan error
+	killOnce  sync.Once
+	closeOnce sync.Once
+}
 
-	cmd := exec.Command(bin, bootstrapCommandArgs(bootstrapUser, "ada@example.com", bootstrapOrg)...) //nolint:gosec // test runs the binary built from this package
-	cmd.Env = cleanEnv("SCYTALE_DATABASE_URL=" + databaseURL)
+func startPromptSession(bin string, args, env []string) (promptSession, error) {
+	cmd := exec.Command(bin, args...) //nolint:gosec // test runs the binary built from this package
+	cmd.Env = env
 	terminal, err := pty.Start(cmd)
 	if err != nil {
-		t.Fatalf("start bootstrap under a pseudo-terminal: %v", err)
+		return nil, err
 	}
-	var (
-		mu     sync.Mutex
-		output bytes.Buffer
-	)
-	readDone := make(chan struct{})
+	session := &unixPromptSession{cmd: cmd, terminal: terminal, exitCh: make(chan error, 1)}
 	go func() {
-		defer close(readDone)
-		buf := make([]byte, 1024)
-		for {
-			n, err := terminal.Read(buf)
-			if n > 0 {
-				mu.Lock()
-				output.Write(buf[:n])
-				mu.Unlock()
-			}
-			if err != nil {
-				return
-			}
-		}
+		session.exitCh <- session.cmd.Wait()
 	}()
+	return session, nil
+}
 
-	prompted := false
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		prompted = strings.Contains(output.String(), "Password:")
-		mu.Unlock()
-		if prompted {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !prompted {
-		_ = cmd.Process.Kill()
-		<-readDone
-		mu.Lock()
-		seen := output.String()
-		mu.Unlock()
-		t.Fatalf("bootstrap did not prompt for a password; terminal output: %q", seen)
-	}
-	if _, err := terminal.Write([]byte(password + "\n")); err != nil {
-		t.Fatalf("write password to terminal: %v", err)
-	}
-	waitErr := cmd.Wait()
-	_ = terminal.Close()
+func (s *unixPromptSession) Read(p []byte) (int, error) {
+	return s.terminal.Read(p)
+}
+
+func (s *unixPromptSession) Write(p []byte) (int, error) {
+	return s.terminal.Write(p)
+}
+
+func (s *unixPromptSession) lineEnding() string {
+	return "\n"
+}
+
+func (s *unixPromptSession) wait(ctx context.Context) (int, error) {
 	select {
-	case <-readDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("terminal output did not close after bootstrap exited")
+	case err := <-s.exitCh:
+		if err == nil {
+			return 0, nil
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), nil
+		}
+		return 0, err
+	case <-ctx.Done():
+		s.kill()
+		return 0, ctx.Err()
 	}
-	mu.Lock()
-	terminalOutput := output.String()
-	mu.Unlock()
-	if waitErr != nil {
-		t.Fatalf("bootstrap under a terminal error = %v; output: %s", waitErr, terminalOutput)
-	}
-	if strings.Contains(terminalOutput, password) {
-		t.Error("terminal output echoed the password")
-	}
-	assertPasswordHashIs(t, storedPasswordHash(t, databaseURL, "ada@example.com"), password)
+}
+
+func (s *unixPromptSession) kill() {
+	s.killOnce.Do(func() {
+		if s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+	})
+}
+
+func (s *unixPromptSession) close() {
+	s.closeOnce.Do(func() {
+		s.kill()
+		_ = s.terminal.Close()
+	})
 }

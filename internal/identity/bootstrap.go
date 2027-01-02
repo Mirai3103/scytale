@@ -13,7 +13,6 @@ import (
 	"github.com/Mirai3103/scytale/internal/redact"
 	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -30,6 +29,13 @@ var (
 	ErrAlreadyInitialized = errors.New("instance is already initialized")
 	// ErrInvalidUserName reports a User name outside the 1-64 character rule.
 	ErrInvalidUserName = errors.New("name must be 1 to 64 characters")
+	// ErrUserNameBlank reports a User name made only of whitespace.
+	ErrUserNameBlank = errors.New("name must not be blank")
+	// ErrUserNameControlCharacter reports a User name containing a control
+	// character.
+	ErrUserNameControlCharacter = errors.New("name must not contain control characters")
+	// ErrUserNameInvalidUTF8 reports a User name that is not valid UTF-8.
+	ErrUserNameInvalidUTF8 = errors.New("name must be valid UTF-8")
 	// ErrInvalidEmail reports an email that is not a usable address.
 	ErrInvalidEmail = errors.New("email must be a valid email address")
 	// ErrEmailInUse reports an email that already belongs to a User.
@@ -56,11 +62,24 @@ type BootstrapResult struct {
 	OrganizationSlug string
 }
 
-// ValidateUserName reports whether name satisfies the 1-64 character rule.
+// ValidateUserName reports whether name is a valid User name: valid UTF-8, 1
+// to 64 Unicode characters, no control characters and at least one
+// non-whitespace character. Names are stored as given and never trimmed.
 func ValidateUserName(name string) error {
+	if !utf8.ValidString(name) {
+		return ErrUserNameInvalidUTF8
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return ErrUserNameControlCharacter
+		}
+	}
 	length := utf8.RuneCountInString(name)
 	if length < minNameLength || length > maxNameLength {
 		return ErrInvalidUserName
+	}
+	if strings.TrimSpace(name) == "" {
+		return ErrUserNameBlank
 	}
 	return nil
 }
@@ -108,10 +127,13 @@ func (s *Service) Bootstrap(ctx context.Context, in BootstrapInput) (BootstrapRe
 	if s.audit == nil {
 		return BootstrapResult{}, errors.New("identity: bootstrap requires an audit service")
 	}
+	if s.tenancy == nil {
+		return BootstrapResult{}, errors.New("identity: bootstrap requires a tenancy service")
+	}
 
 	// Hash outside the transaction so the expensive derivation never holds a
 	// database lock.
-	passwordHash, err := HashPassword(in.Password.Reveal())
+	passwordHash, err := hashPassword(in.Password.Reveal())
 	if err != nil {
 		return BootstrapResult{}, err
 	}
@@ -123,11 +145,15 @@ func (s *Service) Bootstrap(ctx context.Context, in BootstrapInput) (BootstrapRe
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := db.New(tx)
 
-	if _, err := queries.ClaimInstance(ctx); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return BootstrapResult{}, ErrAlreadyInitialized
-		}
+	claim, err := queries.ClaimInstance(ctx)
+	if err != nil {
 		return BootstrapResult{}, fmt.Errorf("claim Instance: %w", err)
+	}
+	switch {
+	case !claim.InstanceExists:
+		return BootstrapResult{}, ErrInstanceStateMissing
+	case !claim.Claimed:
+		return BootstrapResult{}, ErrAlreadyInitialized
 	}
 
 	userID, err := uuid.NewV7()
@@ -155,7 +181,7 @@ func (s *Service) Bootstrap(ctx context.Context, in BootstrapInput) (BootstrapRe
 	if err != nil {
 		return BootstrapResult{}, err
 	}
-	if _, err := s.tenancy.AddMember(ctx, tx, tenancy.AddMemberInput{
+	if _, err := s.tenancy.CreateMembership(ctx, tx, tenancy.CreateMembershipInput{
 		OrganizationID: org.ID,
 		UserID:         userID.String(),
 		RoleSlugs:      []string{tenancy.RoleAdmin},

@@ -47,6 +47,10 @@ func TestUsersSchemaEnforcesNormalizedUniqueEmailsAndPasswordHashes(t *testing.T
 		{name: "email with two at signs", email: "a@b@example.com", uname: "Grace", hash: validHash, code: "23514"},
 		{name: "empty name", email: "grace@example.com", uname: "", hash: validHash, code: "23514"},
 		{name: "long name", email: "grace@example.com", uname: strings.Repeat("a", 65), hash: validHash, code: "23514"},
+		{name: "spaces-only name", email: "grace@example.com", uname: "   ", hash: validHash, code: "23514"},
+		{name: "tab in name", email: "grace@example.com", uname: "Grace\tHopper", hash: validHash, code: "23514"},
+		{name: "newline in name", email: "grace@example.com", uname: "Grace\nHopper", hash: validHash, code: "23514"},
+		{name: "DEL in name", email: "grace@example.com", uname: "Grace\x7fHopper", hash: validHash, code: "23514"},
 		{name: "plaintext password", email: "grace@example.com", uname: "Grace", hash: "plaintext", code: "23514"},
 		{name: "non-argon2id password", email: "grace@example.com", uname: "Grace", hash: "$bcrypt$whatever", code: "23514"},
 	}

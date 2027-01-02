@@ -14,6 +14,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/redact"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/Mirai3103/scytale/internal/testaudit"
 	"github.com/Mirai3103/scytale/internal/testdb"
 	"github.com/Mirai3103/scytale/internal/testleak"
@@ -44,7 +45,10 @@ func openPool(t *testing.T) *pgxpool.Pool {
 
 func newService(pool *pgxpool.Pool) *identity.Service {
 	auditService := audit.New(pool, audit.Options{Now: func() time.Time { return time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC) }})
-	return identity.New(pool, identity.Options{Audit: auditService})
+	return identity.New(pool, identity.Options{
+		Audit:   auditService,
+		Tenancy: tenancy.New(pool, tenancy.Options{Audit: auditService}),
+	})
 }
 
 func redactPassword(value string) redact.Value {
@@ -58,6 +62,95 @@ func validBootstrapInput() identity.BootstrapInput {
 		Password:         redactPassword(testPassword),
 		OrganizationName: testOrgName,
 		Actor:            audit.Actor{Kind: audit.ActorServerOperator},
+	}
+}
+
+func TestValidateUserNameRules(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  error
+		text  string
+	}{
+		{name: "one character", value: "A"},
+		{name: "64 characters", value: strings.Repeat("a", 64)},
+		{name: "64 multi-byte characters", value: strings.Repeat("é", 64)},
+		{name: "65 characters", value: strings.Repeat("a", 65), want: identity.ErrInvalidUserName, text: "1 to 64"},
+		{name: "empty", value: "", want: identity.ErrInvalidUserName, text: "1 to 64"},
+		{name: "spaces only", value: "   ", want: identity.ErrUserNameBlank, text: "must not be blank"},
+		{name: "tab", value: "Ada\tLovelace", want: identity.ErrUserNameControlCharacter, text: "control characters"},
+		{name: "newline", value: "Ada\nLovelace", want: identity.ErrUserNameControlCharacter, text: "control characters"},
+		{name: "NUL", value: "Ada\x00", want: identity.ErrUserNameControlCharacter, text: "control characters"},
+		{name: "invalid UTF-8", value: "Ada\xff", want: identity.ErrUserNameInvalidUTF8, text: "UTF-8"},
+		{name: "spaces around text are kept", value: "  Ada  "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := identity.ValidateUserName(tc.value)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("ValidateUserName() error = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("ValidateUserName() error = %v, want %v", err, tc.want)
+			}
+			if tc.text != "" && !strings.Contains(err.Error(), tc.text) {
+				t.Errorf("error = %q, want it to name %q", err, tc.text)
+			}
+			if tc.value != "" && strings.Contains(err.Error(), tc.value) {
+				t.Errorf("error = %q echoes the rejected name", err)
+			}
+		})
+	}
+}
+
+func TestBootstrapRequiresExplicitDependencies(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	auditService := audit.New(pool, audit.Options{})
+	cases := []struct {
+		name string
+		opts identity.Options
+		want string
+	}{
+		{name: "missing tenancy", opts: identity.Options{Audit: auditService}, want: "tenancy service"},
+		{name: "missing audit", opts: identity.Options{Tenancy: tenancy.New(pool, tenancy.Options{})}, want: "audit service"},
+		{name: "missing both", opts: identity.Options{}, want: "audit service"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := identity.New(pool, tc.opts).Bootstrap(ctx, validBootstrapInput())
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Bootstrap() error = %v, want it to require the %s", err, tc.want)
+			}
+		})
+	}
+	if initialized, err := identity.New(pool, identity.Options{}).Initialized(ctx); err != nil || initialized {
+		t.Errorf("Initialized() = %v, %v; want false, nil", initialized, err)
+	}
+}
+
+func TestBootstrapRejectsMissingInstanceStateRow(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	if _, err := pool.Exec(ctx, `DELETE FROM instance`); err != nil {
+		t.Fatalf("delete Instance state row: %v", err)
+	}
+	service := newService(pool)
+	_, err := service.Bootstrap(ctx, validBootstrapInput())
+	if !errors.Is(err, identity.ErrInstanceStateMissing) {
+		t.Fatalf("Bootstrap() error = %v, want ErrInstanceStateMissing", err)
+	}
+	for _, table := range []string{"users", "organizations", "organization_memberships"} {
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Errorf("%s rows = %d after a missing Instance state row, want 0", table, count)
+		}
 	}
 }
 
@@ -308,10 +401,16 @@ func TestBootstrapRejectsInvalidInputWithoutChangingAnything(t *testing.T) {
 		text   string
 		secret string
 	}{
-		{name: "empty user name", modify: func(in *identity.BootstrapInput) { in.Name = "" }, text: "1 to 64"},
-		{name: "long user name", modify: func(in *identity.BootstrapInput) { in.Name = longName }, text: "1 to 64", secret: longName},
-		{name: "empty organization name", modify: func(in *identity.BootstrapInput) { in.OrganizationName = "" }, text: "organization name must be 1 to 64"},
-		{name: "long organization name", modify: func(in *identity.BootstrapInput) { in.OrganizationName = longName }, text: "organization name must be 1 to 64", secret: longName},
+		{name: "empty user name", modify: func(in *identity.BootstrapInput) { in.Name = "" }, want: identity.ErrInvalidUserName, text: "1 to 64"},
+		{name: "long user name", modify: func(in *identity.BootstrapInput) { in.Name = longName }, want: identity.ErrInvalidUserName, text: "1 to 64", secret: longName},
+		{name: "blank user name", modify: func(in *identity.BootstrapInput) { in.Name = "   " }, want: identity.ErrUserNameBlank, text: "must not be blank"},
+		{name: "control character in user name", modify: func(in *identity.BootstrapInput) { in.Name = "Ada\tLovelace" }, want: identity.ErrUserNameControlCharacter, text: "control characters", secret: "Ada\tLovelace"},
+		{name: "invalid UTF-8 user name", modify: func(in *identity.BootstrapInput) { in.Name = "Ada\xff" }, want: identity.ErrUserNameInvalidUTF8, text: "UTF-8", secret: "Ada\xff"},
+		{name: "empty organization name", modify: func(in *identity.BootstrapInput) { in.OrganizationName = "" }, want: tenancy.ErrInvalidOrganizationName, text: "organization name must be 1 to 64"},
+		{name: "long organization name", modify: func(in *identity.BootstrapInput) { in.OrganizationName = longName }, want: tenancy.ErrInvalidOrganizationName, text: "organization name must be 1 to 64", secret: longName},
+		{name: "blank organization name", modify: func(in *identity.BootstrapInput) { in.OrganizationName = "   " }, want: tenancy.ErrOrganizationNameBlank, text: "organization name must not be blank"},
+		{name: "control character in organization name", modify: func(in *identity.BootstrapInput) { in.OrganizationName = "Acme\tCorp" }, want: tenancy.ErrOrganizationNameControlCharacter, text: "organization name must not contain control characters", secret: "Acme\tCorp"},
+		{name: "invalid UTF-8 organization name", modify: func(in *identity.BootstrapInput) { in.OrganizationName = "Acme\xff" }, want: tenancy.ErrOrganizationNameInvalidUTF8, text: "organization name must be valid UTF-8", secret: "Acme\xff"},
 		{name: "empty email", modify: func(in *identity.BootstrapInput) { in.Email = "   " }, want: identity.ErrInvalidEmail},
 		{name: "malformed email", modify: func(in *identity.BootstrapInput) { in.Email = "not-an-email" }, want: identity.ErrInvalidEmail, secret: "not-an-email"},
 		{name: "email with inner space", modify: func(in *identity.BootstrapInput) { in.Email = "a b@example.com" }, want: identity.ErrInvalidEmail, secret: "a b@example.com"},

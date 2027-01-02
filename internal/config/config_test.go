@@ -1085,7 +1085,9 @@ func TestParseReportsRootKeyAndOtherProblemsTogether(t *testing.T) {
 }
 
 func TestParseBootstrapUsesOnlyDatabaseLogLevelAndPasswordSettings(t *testing.T) {
-	const password = "  bootstrap password with spaces  "
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	password := "  " + markers.Password + "  "
 	cfg, warnings, err := config.ParseBootstrap([]string{
 		"SCYTALE_DATABASE_URL=" + baseDB,
 		"SCYTALE_LOG_LEVEL=debug",
@@ -1108,15 +1110,13 @@ func TestParseBootstrapUsesOnlyDatabaseLogLevelAndPasswordSettings(t *testing.T)
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("LogLevel = %v, want debug", cfg.LogLevel)
 	}
-	if !cfg.PasswordSet {
-		t.Error("PasswordSet = false, want true")
+	if cfg.PasswordSetting != "SCYTALE_BOOTSTRAP_PASSWORD" {
+		t.Errorf("PasswordSetting = %q, want SCYTALE_BOOTSTRAP_PASSWORD", cfg.PasswordSetting)
 	}
 	if cfg.Password.Reveal() != password {
 		t.Errorf("Password = %q, want the exact environment value", cfg.Password.Reveal())
 	}
-	if strings.Contains(fmt.Sprintf("%v %+v", cfg, cfg), password) {
-		t.Error("formatting BootstrapConfig revealed the password")
-	}
+	checker.Check(t, "formatted BootstrapConfig", fmt.Sprintf("%v %+v %#v", cfg, cfg, cfg))
 }
 
 func TestParseBootstrapDefaultsAndRequiresADatabaseURL(t *testing.T) {
@@ -1130,8 +1130,8 @@ func TestParseBootstrapDefaultsAndRequiresADatabaseURL(t *testing.T) {
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("LogLevel = %v, want info", cfg.LogLevel)
 	}
-	if cfg.PasswordSet || !cfg.Password.IsEmpty() {
-		t.Error("PasswordSet = true for an environment without a password")
+	if cfg.PasswordSetting != "" || !cfg.Password.IsEmpty() {
+		t.Errorf("PasswordSetting = %q for an environment without a password, want empty", cfg.PasswordSetting)
 	}
 
 	_, _, err = config.ParseBootstrap([]string{"SCYTALE_PUBLIC_URL=" + basePublic}, noFiles(t))
@@ -1179,8 +1179,8 @@ func TestParseBootstrapAcceptsDatabaseAndPasswordFileVariants(t *testing.T) {
 			if cfg.DatabaseURL.Reveal() != baseDB {
 				t.Errorf("DatabaseURL = %q, want the file value", cfg.DatabaseURL.Reveal())
 			}
-			if !cfg.PasswordSet {
-				t.Error("PasswordSet = false, want true")
+			if cfg.PasswordSetting != "SCYTALE_BOOTSTRAP_PASSWORD_FILE" {
+				t.Errorf("PasswordSetting = %q, want SCYTALE_BOOTSTRAP_PASSWORD_FILE", cfg.PasswordSetting)
 			}
 			if cfg.Password.Reveal() != tc.want {
 				t.Errorf("Password = %q, want %q", cfg.Password.Reveal(), tc.want)
@@ -1190,10 +1190,13 @@ func TestParseBootstrapAcceptsDatabaseAndPasswordFileVariants(t *testing.T) {
 }
 
 func TestParseBootstrapRejectsBothPasswordFormsAndUnreadableFiles(t *testing.T) {
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	missingPath := "/does/not/exist/" + markers.Token
 	_, _, err := config.ParseBootstrap([]string{
 		"SCYTALE_DATABASE_URL=" + baseDB,
-		"SCYTALE_BOOTSTRAP_PASSWORD=" + secret,
-		"SCYTALE_BOOTSTRAP_PASSWORD_FILE=/does/not/exist",
+		"SCYTALE_BOOTSTRAP_PASSWORD=" + markers.Password,
+		"SCYTALE_BOOTSTRAP_PASSWORD_FILE=" + missingPath,
 	}, func(string) ([]byte, error) { return nil, os.ErrNotExist })
 	if err == nil {
 		t.Fatal("ParseBootstrap() error = nil, want both-forms problem")
@@ -1203,19 +1206,39 @@ func TestParseBootstrapRejectsBothPasswordFormsAndUnreadableFiles(t *testing.T) 
 			t.Errorf("error %q does not name %s", err, setting)
 		}
 	}
-	if strings.Contains(err.Error(), secret) {
-		t.Errorf("error %q leaks the password value", err)
-	}
+	checker.Check(t, "both password forms error", err.Error())
 
+	unreadablePath := "/does/not/exist/" + markers.Key
 	_, _, err = config.ParseBootstrap([]string{
 		"SCYTALE_DATABASE_URL=" + baseDB,
-		"SCYTALE_BOOTSTRAP_PASSWORD_FILE=/does/not/exist",
+		"SCYTALE_BOOTSTRAP_PASSWORD_FILE=" + unreadablePath,
 	}, func(string) ([]byte, error) { return nil, os.ErrNotExist })
 	if err == nil {
 		t.Fatal("ParseBootstrap() error = nil, want unreadable password file problem")
 	}
 	if !strings.Contains(err.Error(), "SCYTALE_BOOTSTRAP_PASSWORD_FILE") {
 		t.Errorf("error %q does not name SCYTALE_BOOTSTRAP_PASSWORD_FILE", err)
+	}
+	checker.Check(t, "unreadable password file error", err.Error())
+}
+
+func TestParseBootstrapCapsPasswordFileRead(t *testing.T) {
+	dirname := t.TempDir()
+	path := filepath.Join(dirname, "password")
+	content := []byte(strings.Repeat("a", 1<<20))
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := config.ParseBootstrap([]string{
+		"SCYTALE_DATABASE_URL=" + baseDB,
+		"SCYTALE_BOOTSTRAP_PASSWORD_FILE=" + path,
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatalf("ParseBootstrap() error = %v", err)
+	}
+	got := len(cfg.Password.Reveal())
+	if got <= 512 || got > 4097 {
+		t.Errorf("password length from an oversized file = %d bytes, want it capped just above 512", got)
 	}
 }
 

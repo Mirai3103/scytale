@@ -73,9 +73,9 @@ linters:
             - pkg: "github.com/Mirai3103/scytale/internal/postgres"
               desc: "identity must not import infrastructure modules"
             - pkg: "github.com/Mirai3103/scytale/internal/keyring"
-              desc: "identity must not import other domain modules except tenancy and audit"
+              desc: "identity must not import domain modules other than tenancy, authz and audit"
             - pkg: "github.com/Mirai3103/scytale/internal/vault"
-              desc: "identity must not import other domain modules except tenancy and audit"
+              desc: "identity must not import domain modules other than tenancy, authz and audit"
         tenancy-is-domain:
           list-mode: lax
           files:
@@ -89,11 +89,11 @@ linters:
             - pkg: "github.com/Mirai3103/scytale/internal/postgres"
               desc: "tenancy must not import infrastructure modules"
             - pkg: "github.com/Mirai3103/scytale/internal/keyring"
-              desc: "tenancy must not import other domain modules"
+              desc: "tenancy must not import domain modules other than authz and audit"
             - pkg: "github.com/Mirai3103/scytale/internal/identity"
-              desc: "tenancy must not import other domain modules"
+              desc: "tenancy must not import domain modules other than authz and audit"
             - pkg: "github.com/Mirai3103/scytale/internal/vault"
-              desc: "tenancy must not import other domain modules"
+              desc: "tenancy must not import domain modules other than authz and audit"
         keyring-is-domain:
           list-mode: lax
           files:

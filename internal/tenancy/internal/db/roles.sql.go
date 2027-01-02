@@ -11,6 +11,24 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const getOrganizationRoleBySlug = `-- name: GetOrganizationRoleBySlug :one
+SELECT id
+FROM organization_roles
+WHERE organization_id = $1 AND lower(slug) = lower($2::text)
+`
+
+type GetOrganizationRoleBySlugParams struct {
+	OrganizationID pgtype.UUID
+	Slug           string
+}
+
+func (q *Queries) GetOrganizationRoleBySlug(ctx context.Context, arg GetOrganizationRoleBySlugParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, getOrganizationRoleBySlug, arg.OrganizationID, arg.Slug)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const insertOrganizationRole = `-- name: InsertOrganizationRole :exec
 INSERT INTO organization_roles (id, organization_id, slug, name, built_in)
 VALUES ($1, $2, $3, $4, $5)

@@ -1,12 +1,13 @@
 -- +goose Up
--- Organizations are the tenant boundary. slug is unique across the Instance
--- and derived from the name at creation. organization_roles are Org-scoped
--- Roles; built-in Roles are seeded with every Organization and are immutable.
--- organization_memberships bind a User to an Organization, and a Membership
--- can hold several Roles through organization_membership_roles. Every
--- tenant-owned table carries organization_id; the Role link uses composite
--- foreign keys that include organization_id so the database rejects a link
--- that crosses Organizations. No triggers (ADR-0006).
+-- Organizations are the isolation boundary within the Instance. slug is unique
+-- across the Instance and derived from the name at creation.
+-- organization_roles are Organization-scoped Roles; built-in Roles are seeded
+-- with every Organization and are immutable. organization_memberships bind a
+-- User to an Organization, and a Membership can hold several Roles through
+-- organization_membership_roles. Every Organization-owned table carries
+-- organization_id; the Role link uses composite foreign keys that include
+-- organization_id so the database rejects a link that crosses Organizations.
+-- No triggers (ADR-0006).
 CREATE TABLE organizations (
     id uuid PRIMARY KEY,
     slug text NOT NULL CHECK (
@@ -15,7 +16,11 @@ CREATE TABLE organizations (
         AND slug ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])$'
         AND slug !~ '--'
     ),
-    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
+    name text NOT NULL CHECK (
+        char_length(name) BETWEEN 1 AND 64
+        AND name !~ '[[:cntrl:]]'
+        AND btrim(name) <> ''
+    ),
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -30,7 +35,11 @@ CREATE TABLE organization_roles (
         AND slug ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
         AND slug !~ '--'
     ),
-    name text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 64),
+    name text NOT NULL CHECK (
+        char_length(name) BETWEEN 1 AND 64
+        AND name !~ '[[:cntrl:]]'
+        AND btrim(name) <> ''
+    ),
     built_in boolean NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT organization_roles_org_id_unique UNIQUE (organization_id, id)

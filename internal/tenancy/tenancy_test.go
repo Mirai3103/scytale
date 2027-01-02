@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/testaudit"
 	"github.com/Mirai3103/scytale/internal/testdb"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -127,6 +130,26 @@ func TestCreateOrganizationCreatesBuiltInRolesAndAuditEvent(t *testing.T) {
 	}
 }
 
+func TestCreateOrganizationMapsSlugConflictToDomainError(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	service, _ := newService(pool)
+	createTestOrganization(t, ctx, pool, service)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = service.CreateOrganization(ctx, tx, tenancy.CreateOrganizationInput{
+		Name:  "ACME-corp",
+		Actor: audit.Actor{Kind: audit.ActorServerOperator},
+	})
+	if !errors.Is(err, tenancy.ErrSlugInUse) {
+		t.Fatalf("CreateOrganization() error = %v, want ErrSlugInUse", err)
+	}
+}
+
 func TestCreateOrganizationUsesFallbackSlugWhenNothingValidRemains(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t)
@@ -148,29 +171,88 @@ func TestCreateOrganizationUsesFallbackSlugWhenNothingValidRemains(t *testing.T)
 	}
 }
 
+func TestValidateOrganizationNameRules(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  error
+		text  string
+	}{
+		{name: "one character", value: "A"},
+		{name: "64 characters", value: strings.Repeat("a", 64)},
+		{name: "64 multi-byte characters", value: strings.Repeat("é", 64)},
+		{name: "65 characters", value: strings.Repeat("a", 65), want: tenancy.ErrInvalidOrganizationName, text: "1 to 64"},
+		{name: "empty", value: "", want: tenancy.ErrInvalidOrganizationName, text: "1 to 64"},
+		{name: "spaces only", value: "   ", want: tenancy.ErrOrganizationNameBlank, text: "must not be blank"},
+		{name: "tab", value: "Acme\tCorp", want: tenancy.ErrOrganizationNameControlCharacter, text: "control characters"},
+		{name: "newline", value: "Acme\nCorp", want: tenancy.ErrOrganizationNameControlCharacter, text: "control characters"},
+		{name: "NUL", value: "Acme\x00Corp", want: tenancy.ErrOrganizationNameControlCharacter, text: "control characters"},
+		{name: "invalid UTF-8", value: "Acme\xff", want: tenancy.ErrOrganizationNameInvalidUTF8, text: "UTF-8"},
+		{name: "spaces around text are kept", value: "  Acme  "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tenancy.ValidateOrganizationName(tc.value)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("ValidateOrganizationName() error = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("ValidateOrganizationName() error = %v, want %v", err, tc.want)
+			}
+			if tc.text != "" && !strings.Contains(err.Error(), tc.text) {
+				t.Errorf("error = %q, want it to name %q", err, tc.text)
+			}
+			if tc.value != "" && strings.Contains(err.Error(), tc.value) {
+				t.Errorf("error = %q echoes the rejected name", err)
+			}
+		})
+	}
+}
+
 func TestCreateOrganizationRejectsInvalidNames(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t)
 	service, _ := newService(pool)
-	for _, name := range []string{"", strings.Repeat("a", 65)} {
-		tx, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatalf("begin: %v", err)
-		}
-		_, err = service.CreateOrganization(ctx, tx, tenancy.CreateOrganizationInput{
-			Name:  name,
-			Actor: audit.Actor{Kind: audit.ActorServerOperator},
+	cases := []struct {
+		name  string
+		value string
+		want  error
+		text  string
+	}{
+		{name: "empty", value: "", want: tenancy.ErrInvalidOrganizationName, text: "1 to 64"},
+		{name: "65 characters", value: strings.Repeat("a", 65), want: tenancy.ErrInvalidOrganizationName, text: "1 to 64"},
+		{name: "spaces only", value: "   ", want: tenancy.ErrOrganizationNameBlank, text: "must not be blank"},
+		{name: "tab", value: "Acme\tCorp", want: tenancy.ErrOrganizationNameControlCharacter, text: "control characters"},
+		{name: "NUL", value: "Acme\x00Corp", want: tenancy.ErrOrganizationNameControlCharacter, text: "control characters"},
+		{name: "invalid UTF-8", value: "Acme\xff", want: tenancy.ErrOrganizationNameInvalidUTF8, text: "UTF-8"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatalf("begin: %v", err)
+			}
+			_, err = service.CreateOrganization(ctx, tx, tenancy.CreateOrganizationInput{
+				Name:  tc.value,
+				Actor: audit.Actor{Kind: audit.ActorServerOperator},
+			})
+			_ = tx.Rollback(ctx)
+			if err == nil {
+				t.Fatal("CreateOrganization() error = nil, want a name rule error")
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("CreateOrganization() error = %v, want %v", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.text) {
+				t.Errorf("error = %q, want it to name %q", err, tc.text)
+			}
+			if tc.value != "" && strings.Contains(err.Error(), tc.value) {
+				t.Errorf("error = %q echoes the rejected name", err)
+			}
 		})
-		_ = tx.Rollback(ctx)
-		if err == nil {
-			t.Fatalf("CreateOrganization(name length %d) error = nil, want a name rule error", len(name))
-		}
-		if !strings.Contains(err.Error(), "1 to 64") {
-			t.Errorf("error = %q, want it to name the 1-64 character rule", err)
-		}
-		if name != "" && strings.Contains(err.Error(), name) {
-			t.Errorf("error = %q echoes the rejected name", err)
-		}
 	}
 	var count int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM organizations`).Scan(&count); err != nil {
@@ -178,6 +260,43 @@ func TestCreateOrganizationRejectsInvalidNames(t *testing.T) {
 	}
 	if count != 0 {
 		t.Errorf("organizations = %d after rejected names, want 0", count)
+	}
+}
+
+func TestOrganizationsSchemaRejectsInvalidNames(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	insert := func(name string) error {
+		id, err := uuid.NewV7()
+		if err != nil {
+			t.Fatalf("NewV7: %v", err)
+		}
+		_, err = pool.Exec(ctx, `INSERT INTO organizations (id, slug, name) VALUES ($1, $2, $3)`, id.String(), id.String(), name)
+		return err
+	}
+	rejections := []struct {
+		name  string
+		value string
+	}{
+		{name: "spaces only", value: "   "},
+		{name: "tab", value: "Acme\tCorp"},
+		{name: "newline", value: "Acme\nCorp"},
+		{name: "DEL", value: "Acme\x7fCorp"},
+	}
+	for _, tc := range rejections {
+		t.Run(tc.name, func(t *testing.T) {
+			err := insert(tc.value)
+			if err == nil {
+				t.Fatal("insert succeeded, want a constraint rejection")
+			}
+			var sqlState interface{ SQLState() string }
+			if !errors.As(err, &sqlState) || sqlState.SQLState() != "23514" {
+				t.Fatalf("error = %v, want check_violation (23514)", err)
+			}
+		})
+	}
+	if err := insert("  Acme Corp  "); err != nil {
+		t.Errorf("insert name with spaces around text error = %v, want nil", err)
 	}
 }
 
@@ -215,7 +334,7 @@ func insertTestUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool) strin
 	return id.String()
 }
 
-func TestAddMemberAssignsSeveralRolesToAMembership(t *testing.T) {
+func TestCreateMembershipAssignsSeveralRoles(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t)
 	service, _ := newService(pool)
@@ -227,13 +346,13 @@ func TestAddMemberAssignsSeveralRolesToAMembership(t *testing.T) {
 		t.Fatalf("begin: %v", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	membershipID, err := service.AddMember(ctx, tx, tenancy.AddMemberInput{
+	membershipID, err := service.CreateMembership(ctx, tx, tenancy.CreateMembershipInput{
 		OrganizationID: org.ID,
 		UserID:         userID,
 		RoleSlugs:      []string{tenancy.RoleAdmin, tenancy.RoleMember},
 	})
 	if err != nil {
-		t.Fatalf("AddMember() error = %v", err)
+		t.Fatalf("CreateMembership() error = %v", err)
 	}
 	if _, err := uuid.Parse(membershipID); err != nil {
 		t.Fatalf("membership ID = %q, want a UUID", membershipID)
@@ -276,7 +395,7 @@ func TestAddMemberAssignsSeveralRolesToAMembership(t *testing.T) {
 	}
 }
 
-func TestAddMemberRejectsMissingOrUnknownRoles(t *testing.T) {
+func TestCreateMembershipRejectsMissingOrUnknownRoles(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t)
 	service, _ := newService(pool)
@@ -298,13 +417,13 @@ func TestAddMemberRejectsMissingOrUnknownRoles(t *testing.T) {
 				t.Fatalf("begin: %v", err)
 			}
 			defer func() { _ = tx.Rollback(ctx) }()
-			_, err = service.AddMember(ctx, tx, tenancy.AddMemberInput{
+			_, err = service.CreateMembership(ctx, tx, tenancy.CreateMembershipInput{
 				OrganizationID: org.ID,
 				UserID:         userID,
 				RoleSlugs:      tc.roles,
 			})
 			if !errors.Is(err, tc.want) {
-				t.Fatalf("AddMember() error = %v, want %v", err, tc.want)
+				t.Fatalf("CreateMembership() error = %v, want %v", err, tc.want)
 			}
 		})
 	}
@@ -367,58 +486,103 @@ func foreignKeys(t *testing.T, ctx context.Context, pool *pgxpool.Pool, table st
 	return keys
 }
 
-func TestEveryTenantOwnedTableHasItsCompositeOrganizationForeignKeys(t *testing.T) {
-	ctx := context.Background()
-	pool := openPool(t)
+// globalTables are the public tables that belong to the Instance or the
+// platform rather than to one Organization. Every other public table is
+// Organization-owned and must carry organization_id and composite Organization
+// foreign keys. Adding an entry here is an explicit decision, so every entry
+// states why the table is not scoped to one Organization.
+var globalTables = map[string]string{
+	"goose_db_version": "goose migration ledger",
+	"instance":         "the Instance-wide singleton state",
+	"schema_release":   "migration compatibility metadata",
+	"deks":             "key material rows, currently the Instance-wide System DEK",
+	"audit_log":        "the partitioned Audit Log, whose Audit Events may belong to an Instance, Organization or Project; audit_log_YYYY_MM partitions are children of this table and are not listed separately",
+	"users":            "Instance-wide Users, who can hold Memberships in several Organizations",
+	"organizations":    "the Organization root table itself",
+}
 
+// checkOrganizationOwnershipGuardrail checks the public schema against the
+// guardrail: every table is either an allowlisted global table or an
+// Organization-owned table with organization_id NOT NULL, an
+// (organization_id) -> organizations(id) foreign key and composite foreign
+// keys to every other Organization-owned table.
+func checkOrganizationOwnershipGuardrail(t *testing.T, ctx context.Context, pool *pgxpool.Pool, global map[string]string) error {
+	t.Helper()
 	rows, err := pool.Query(ctx, `
 		SELECT c.relname
 		FROM pg_class c
 		JOIN pg_namespace n ON n.oid = c.relnamespace
-		JOIN pg_attribute a ON a.attrelid = c.oid
 		WHERE n.nspname = 'public'
 		  AND c.relkind IN ('r', 'p')
-		  AND a.attname = 'organization_id'
-		  AND a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull
-		  AND c.relname <> 'organizations'
+		  AND NOT c.relispartition
 		ORDER BY c.relname`)
 	if err != nil {
-		t.Fatalf("list tenant-owned tables: %v", err)
+		return fmt.Errorf("list public tables: %w", err)
 	}
 	defer rows.Close()
 	var tables []string
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			t.Fatalf("scan tenant-owned table: %v", err)
+			return fmt.Errorf("scan public table: %w", err)
 		}
 		tables = append(tables, name)
 	}
 	if err := rows.Err(); err != nil {
-		t.Fatalf("iterate tenant-owned tables: %v", err)
+		return fmt.Errorf("iterate public tables: %w", err)
 	}
-	tenantOwned := make(map[string]bool, len(tables))
+	actual := make(map[string]bool, len(tables))
 	for _, table := range tables {
-		tenantOwned[table] = true
+		actual[table] = true
 	}
-	for _, want := range []string{"organization_roles", "organization_memberships", "organization_membership_roles"} {
-		if !tenantOwned[want] {
-			t.Fatalf("tenant-owned tables = %v, want %s among them", tables, want)
+	var problems []string
+	for name := range global {
+		if !actual[name] {
+			problems = append(problems, fmt.Sprintf("allowlisted global table %s does not exist in the public schema", name))
 		}
 	}
-
+	organizationOwned := make(map[string]bool, len(tables))
 	for _, table := range tables {
-		keys := foreignKeys(t, ctx, pool, table)
+		if _, isGlobal := global[table]; !isGlobal {
+			organizationOwned[table] = true
+		}
+	}
+	for _, want := range []string{"organization_roles", "organization_memberships", "organization_membership_roles"} {
+		if !organizationOwned[want] {
+			problems = append(problems, fmt.Sprintf("expected Organization-owned table %s is missing", want))
+		}
+	}
+	for _, table := range tables {
+		if !organizationOwned[table] {
+			continue
+		}
+		var organizationIDNotNull bool
+		err := pool.QueryRow(ctx, `
+			SELECT a.attnotnull
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			JOIN pg_attribute a ON a.attrelid = c.oid
+			WHERE n.nspname = 'public' AND c.relname = $1
+			  AND a.attname = 'organization_id'
+			  AND a.attnum > 0 AND NOT a.attisdropped`, table).Scan(&organizationIDNotNull)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			problems = append(problems, fmt.Sprintf("%s is not allowlisted as a global table and has no organization_id column", table))
+		case err != nil:
+			return fmt.Errorf("read organization_id of %s: %w", table, err)
+		case !organizationIDNotNull:
+			problems = append(problems, fmt.Sprintf("%s.organization_id must be NOT NULL", table))
+		}
 		anchored := false
-		for _, key := range keys {
+		for _, key := range foreignKeys(t, ctx, pool, table) {
 			if key.ref == "organizations" {
 				if len(key.cols) == 1 && key.cols[0] == "organization_id" && len(key.refCols) == 1 && key.refCols[0] == "id" {
 					anchored = true
 				} else {
-					t.Errorf("%s foreign key %s references organizations as %v -> %v, want (organization_id) -> (id)", table, key.name, key.cols, key.refCols)
+					problems = append(problems, fmt.Sprintf("%s foreign key %s references organizations as %v -> %v, want (organization_id) -> (id)", table, key.name, key.cols, key.refCols))
 				}
 			}
-			if !tenantOwned[key.ref] {
+			if !organizationOwned[key.ref] {
 				continue
 			}
 			orgIndex := -1
@@ -429,17 +593,93 @@ func TestEveryTenantOwnedTableHasItsCompositeOrganizationForeignKeys(t *testing.
 				}
 			}
 			if len(key.cols) < 2 || orgIndex < 0 {
-				t.Errorf("%s foreign key %s -> %s is not composite with organization_id (columns %v)", table, key.name, key.ref, key.cols)
+				problems = append(problems, fmt.Sprintf("%s foreign key %s -> %s is not composite with organization_id (columns %v)", table, key.name, key.ref, key.cols))
 				continue
 			}
 			if key.refCols[orgIndex] != "organization_id" {
-				t.Errorf("%s foreign key %s references %s.%s as the tenant column, want organization_id", table, key.name, key.ref, key.refCols[orgIndex])
+				problems = append(problems, fmt.Sprintf("%s foreign key %s references %s.%s as the Organization column, want organization_id", table, key.name, key.ref, key.refCols[orgIndex]))
 			}
 		}
 		if !anchored {
-			t.Errorf("%s has no (organization_id) -> organizations(id) foreign key", table)
+			problems = append(problems, fmt.Sprintf("%s has no (organization_id) -> organizations(id) foreign key", table))
 		}
 	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func TestEveryOrganizationOwnedTableHasItsCompositeOrganizationForeignKeys(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+
+	if err := checkOrganizationOwnershipGuardrail(t, ctx, pool, globalTables); err != nil {
+		t.Fatalf("schema guardrail failed on the migrated schema: %v", err)
+	}
+
+	createTable := func(t *testing.T, statement string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, statement); err != nil {
+			t.Fatalf("create test table: %v", err)
+		}
+	}
+	dropTables := func(t *testing.T, names ...string) {
+		t.Helper()
+		t.Cleanup(func() {
+			for _, name := range names {
+				if _, err := pool.Exec(context.Background(), `DROP TABLE IF EXISTS `+name+` CASCADE`); err != nil {
+					t.Errorf("drop test table %s: %v", name, err)
+				}
+			}
+		})
+	}
+
+	t.Run("rejects a stale allowlist entry", func(t *testing.T) {
+		stale := maps.Clone(globalTables)
+		stale["retired_table"] = "renamed away"
+		err := checkOrganizationOwnershipGuardrail(t, ctx, pool, stale)
+		if err == nil || !strings.Contains(err.Error(), "retired_table") {
+			t.Fatalf("guardrail = %v, want an error naming the stale allowlist entry retired_table", err)
+		}
+	})
+
+	t.Run("rejects a table without organization_id", func(t *testing.T) {
+		createTable(t, `CREATE TABLE projects (id uuid PRIMARY KEY)`)
+		dropTables(t, "projects")
+		err := checkOrganizationOwnershipGuardrail(t, ctx, pool, globalTables)
+		if err == nil || !strings.Contains(err.Error(), "projects") || !strings.Contains(err.Error(), "has no organization_id column") {
+			t.Fatalf("guardrail = %v, want an error naming projects and its missing organization_id", err)
+		}
+	})
+
+	t.Run("rejects a nullable organization_id", func(t *testing.T) {
+		createTable(t, `CREATE TABLE projects (id uuid PRIMARY KEY, organization_id uuid REFERENCES organizations (id))`)
+		dropTables(t, "projects")
+		err := checkOrganizationOwnershipGuardrail(t, ctx, pool, globalTables)
+		if err == nil || !strings.Contains(err.Error(), "projects.organization_id must be NOT NULL") {
+			t.Fatalf("guardrail = %v, want an error requiring projects.organization_id NOT NULL", err)
+		}
+	})
+
+	t.Run("rejects an organization_id without the anchoring foreign key", func(t *testing.T) {
+		createTable(t, `CREATE TABLE projects (id uuid PRIMARY KEY, organization_id uuid NOT NULL)`)
+		dropTables(t, "projects")
+		err := checkOrganizationOwnershipGuardrail(t, ctx, pool, globalTables)
+		if err == nil || !strings.Contains(err.Error(), "projects has no (organization_id) -> organizations(id) foreign key") {
+			t.Fatalf("guardrail = %v, want an error requiring the anchoring foreign key on projects", err)
+		}
+	})
+
+	t.Run("rejects a single-column reference to another Organization-owned table", func(t *testing.T) {
+		createTable(t, `CREATE TABLE projects (id uuid PRIMARY KEY, organization_id uuid NOT NULL REFERENCES organizations (id))`)
+		createTable(t, `CREATE TABLE project_environments (id uuid PRIMARY KEY, organization_id uuid NOT NULL REFERENCES organizations (id), project_id uuid NOT NULL REFERENCES projects (id))`)
+		dropTables(t, "project_environments", "projects")
+		err := checkOrganizationOwnershipGuardrail(t, ctx, pool, globalTables)
+		if err == nil || !strings.Contains(err.Error(), "project_environments foreign key project_environments_project_id_fkey -> projects is not composite with organization_id") {
+			t.Fatalf("guardrail = %v, want an error rejecting the single-column project_id reference", err)
+		}
+	})
 }
 
 func TestDatabaseRejectsARoleLinkCrossingOrganizations(t *testing.T) {
@@ -454,7 +694,7 @@ func TestDatabaseRejectsARoleLinkCrossingOrganizations(t *testing.T) {
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
 		org, err := service.CreateOrganization(ctx, tx, tenancy.CreateOrganizationInput{
-			Name:  "Other Org",
+			Name:  "Other Organization",
 			Actor: audit.Actor{Kind: audit.ActorServerOperator},
 		})
 		if err != nil {
@@ -474,14 +714,14 @@ func TestDatabaseRejectsARoleLinkCrossingOrganizations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	membershipA, err := service.AddMember(ctx, tx, tenancy.AddMemberInput{
+	membershipA, err := service.CreateMembership(ctx, tx, tenancy.CreateMembershipInput{
 		OrganizationID: orgA.ID,
 		UserID:         userID,
 		RoleSlugs:      []string{tenancy.RoleAdmin},
 	})
 	if err != nil {
 		_ = tx.Rollback(ctx)
-		t.Fatalf("AddMember(org A) error = %v", err)
+		t.Fatalf("CreateMembership(Organization A) error = %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit membership: %v", err)
@@ -490,14 +730,14 @@ func TestDatabaseRejectsARoleLinkCrossingOrganizations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
-	membershipB, err := service.AddMember(ctx, tx, tenancy.AddMemberInput{
+	membershipB, err := service.CreateMembership(ctx, tx, tenancy.CreateMembershipInput{
 		OrganizationID: orgB.ID,
 		UserID:         userID,
 		RoleSlugs:      []string{tenancy.RoleAdmin},
 	})
 	if err != nil {
 		_ = tx.Rollback(ctx)
-		t.Fatalf("AddMember(org B) error = %v", err)
+		t.Fatalf("CreateMembership(Organization B) error = %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit second membership: %v", err)
@@ -523,7 +763,7 @@ func TestDatabaseRejectsARoleLinkCrossingOrganizations(t *testing.T) {
 		{name: "membership from another organization", orgID: orgB.ID, membershipID: membershipA, roleID: roleBAdmin},
 		{name: "role from another organization", orgID: orgA.ID, membershipID: membershipA, roleID: roleBAdmin},
 		{name: "organization neither belongs to", orgID: orgB.ID, membershipID: membershipA, roleID: roleAAdmin},
-		{name: "membership of the other org with the first org", orgID: orgA.ID, membershipID: membershipB, roleID: roleAAdmin},
+		{name: "membership of the other Organization with the first Organization", orgID: orgA.ID, membershipID: membershipB, roleID: roleAAdmin},
 	}
 	for _, tc := range crossOrgLinks {
 		t.Run(tc.name, func(t *testing.T) {

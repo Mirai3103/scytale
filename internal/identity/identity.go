@@ -21,10 +21,13 @@ const undefinedTableCode = "42P01"
 // listens before migrating, so public reads can race the first migration.
 var ErrInstanceStateMissing = errors.New("instance state is missing")
 
-// Options configures a Service. Audit is required for Bootstrap; it writes the
-// bootstrap Audit Events through the audit module in the caller's transaction.
+// Options configures a Service. Bootstrap requires both Audit (which writes
+// the bootstrap Audit Events in the caller's transaction) and Tenancy (which
+// creates the Organization, its built-in Roles and its Membership in the same
+// transaction).
 type Options struct {
-	Audit *audit.Service
+	Audit   *audit.Service
+	Tenancy *tenancy.Service
 }
 
 // Service is the public interface of the identity module.
@@ -41,7 +44,7 @@ func New(pool *pgxpool.Pool, opts Options) *Service {
 		pool:    pool,
 		queries: db.New(pool),
 		audit:   opts.Audit,
-		tenancy: tenancy.New(pool, tenancy.Options{Audit: opts.Audit}),
+		tenancy: opts.Tenancy,
 	}
 }
 
