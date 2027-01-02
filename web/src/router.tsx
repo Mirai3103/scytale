@@ -6,13 +6,17 @@ import {
   Outlet,
   type RegisteredRouter,
   type RouterHistory,
+  useRouterState,
 } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
 import { NotFoundPage } from "@/components/not-found-page";
+import { PageError } from "@/components/page-error";
 import { PageLoading } from "@/components/page-loading";
 import { useCurrentUser } from "@/features/auth/api";
 import { AuthSync } from "@/features/auth/auth-sync";
 import { safeReturnPath } from "@/features/auth/return-path";
+import { useInstanceStatus } from "@/features/instance/api";
+import { requestIdOf } from "@/lib/problem";
 import { AppShell } from "@/routes/app-shell";
 import { RouteErrorBoundary } from "@/routes/route-error-boundary";
 
@@ -35,13 +39,66 @@ const LoginPage = lazy(async () => {
   return { default: page.LoginPage };
 });
 
+const SetupPage = lazy(async () => {
+  const page = await import("./features/instance/setup-page");
+  return { default: page.SetupPage };
+});
+
 type LoginSearch = { redirect?: string };
 
+function CenteredPage({ children }: { children: ReactNode }) {
+  return (
+    <main className="flex min-h-screen items-start justify-center px-6 py-12">{children}</main>
+  );
+}
+
 function RootLayout() {
+  const status = useInstanceStatus();
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
+
+  if (status.isPending) {
+    return (
+      <CenteredPage>
+        <PageLoading />
+      </CenteredPage>
+    );
+  }
+  if (status.isError) {
+    return (
+      <CenteredPage>
+        <PageError
+          title="Could not check the Instance status"
+          message="Scytale could not read whether this Instance is set up. Check your connection and try again."
+          actionLabel="Retry"
+          onAction={() => {
+            void status.refetch();
+          }}
+          requestId={requestIdOf(status.error)}
+        />
+      </CenteredPage>
+    );
+  }
+  if (!status.data.initialized) {
+    if (pathname !== "/setup") {
+      return <Navigate to="/setup" replace />;
+    }
+    return <Outlet />;
+  }
+  if (pathname === "/setup") {
+    return <Navigate to="/" replace />;
+  }
   return (
     <AuthSync>
       <Outlet />
     </AuthSync>
+  );
+}
+
+function SetupRoute() {
+  return (
+    <Suspense fallback={<PageLoading />}>
+      <SetupPage />
+    </Suspense>
   );
 }
 
@@ -64,6 +121,13 @@ function ProjectsRoute() {
 
 const rootRoute = createRootRoute({
   component: RootLayout,
+  errorComponent: RouteErrorBoundary,
+});
+
+const setupRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/setup",
+  component: SetupRoute,
   errorComponent: RouteErrorBoundary,
 });
 
@@ -124,6 +188,7 @@ const notFoundRoute = createRoute({
 });
 
 const routeTree = rootRoute.addChildren([
+  setupRoute,
   loginRoute,
   authenticatedRoute.addChildren([indexRoute, projectsRoute, notFoundRoute]),
 ]);

@@ -93,6 +93,10 @@ func (stubSessions) Authenticate(context.Context, string) (identity.Session, err
 	return identity.Session{}, identity.ErrSessionInvalid
 }
 
+func (stubSessions) Setup(context.Context, identity.SetupInput) (identity.SetupResult, error) {
+	return identity.SetupResult{}, identity.ErrBootstrapTokenInvalid
+}
+
 type stubOrganizations struct{}
 
 func (stubOrganizations) ListOrganizations(context.Context, authz.Principal) ([]tenancy.Organization, error) {

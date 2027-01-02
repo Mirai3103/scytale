@@ -54,6 +54,7 @@ type Sessions interface {
 	Login(ctx context.Context, in identity.LoginInput) (identity.LoginResult, error)
 	Logout(ctx context.Context, in identity.LogoutInput) error
 	Authenticate(ctx context.Context, token string) (identity.Session, error)
+	Setup(ctx context.Context, in identity.SetupInput) (identity.SetupResult, error)
 }
 
 // AuthMode declares how an operation authenticates its caller. Every

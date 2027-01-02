@@ -532,6 +532,15 @@ func TestNoOperationLeaksPlantedMarkers(t *testing.T) {
 			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)
 			return req
 		},
+		"POST /api/v1/instance/setup": func(markers testleak.Markers) *http.Request {
+			body := `{"name":"` + markers.Key + `","email":"` + markers.Key + `@example.com","password":"` + markers.Password +
+				`","organization_name":"` + markers.Key + `","bootstrap_token":"` + markers.Token + `"}`
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/instance/setup?token="+url.QueryEscape(markers.Token), strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+markers.Token)
+			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)
+			return req
+		},
 		"POST /api/v1/auth/logout": func(markers testleak.Markers) *http.Request {
 			req := leakRequest(http.MethodPost, "/api/v1/auth/logout?token="+url.QueryEscape(markers.Token), markers)
 			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)

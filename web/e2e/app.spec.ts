@@ -51,8 +51,8 @@ test("index.html has no inline script and hashed assets are cached indefinitely"
   page,
   scytaleServer,
 }) => {
-  await page.goto(`${scytaleServer.baseURL}/login`);
-  await expect(page.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
+  await page.goto(`${scytaleServer.baseURL}/setup`);
+  await expect(page.getByRole("heading", { name: "Set up Scytale", level: 1 })).toBeVisible();
 
   const index = await api.get("/");
   expect(index.status).toBe(200);
@@ -648,8 +648,8 @@ test("leak markers never reach logs, error bodies, headers or the page", async (
   const index = await api.get(`/?token=${encodedToken}`);
   expect(index.status).toBe(200);
 
-  await page.goto(`${scytaleServer.baseURL}/login`);
-  await expect(page.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
+  await page.goto(`${scytaleServer.baseURL}/setup`);
+  await expect(page.getByRole("heading", { name: "Set up Scytale", level: 1 })).toBeVisible();
   await expectAccessible(page);
 
   // The requests carried the markers and reached the server.

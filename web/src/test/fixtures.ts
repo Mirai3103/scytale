@@ -16,7 +16,7 @@ export function organization(overrides: Partial<OrganizationBody> = {}): Organiz
 /** Mock response body typed from the generated client. */
 export function instanceStatus(overrides: Partial<InstanceStatusBody> = {}): InstanceStatusBody {
   return {
-    initialized: false,
+    initialized: true,
     bootstrap_token_required: true,
     ...overrides,
   };

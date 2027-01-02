@@ -83,6 +83,29 @@ export type Problem = {
     type: string;
 };
 
+export type SetupBody = {
+    /**
+     * Bootstrap token. Required when the Instance's public URL is not a loopback address.
+     */
+    bootstrap_token?: string;
+    /**
+     * Email address of the first Instance Admin User; matched regardless of case and surrounding spaces.
+     */
+    email: string;
+    /**
+     * Display name of the first Instance Admin User.
+     */
+    name: string;
+    /**
+     * Name of the first Organization.
+     */
+    organization_name: string;
+    /**
+     * Password of the first Instance Admin User, never trimmed.
+     */
+    password: string;
+};
+
 export type UserBody = {
     /**
      * Normalized email address.
@@ -151,6 +174,31 @@ export type LogoutResponses = {
 };
 
 export type LogoutResponse = LogoutResponses[keyof LogoutResponses];
+
+export type SetupInstanceData = {
+    body: SetupBody;
+    path?: never;
+    query?: never;
+    url: '/api/v1/instance/setup';
+};
+
+export type SetupInstanceErrors = {
+    /**
+     * Error
+     */
+    default: Problem;
+};
+
+export type SetupInstanceError = SetupInstanceErrors[keyof SetupInstanceErrors];
+
+export type SetupInstanceResponses = {
+    /**
+     * OK
+     */
+    200: UserBody;
+};
+
+export type SetupInstanceResponse = SetupInstanceResponses[keyof SetupInstanceResponses];
 
 export type GetInstanceStatusData = {
     body?: never;

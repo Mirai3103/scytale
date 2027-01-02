@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetCurrentUserData, GetCurrentUserErrors, GetCurrentUserResponses, GetInstanceStatusData, GetInstanceStatusErrors, GetInstanceStatusResponses, GetLivezData, GetLivezErrors, GetLivezResponses, GetOrganizationData, GetOrganizationErrors, GetOrganizationResponses, GetReadyzData, GetReadyzErrors, GetReadyzResponses, ListOrganizationsData, ListOrganizationsErrors, ListOrganizationsResponses, LoginData, LoginErrors, LoginResponses, LogoutData, LogoutErrors, LogoutResponses } from './types.gen';
+import type { GetCurrentUserData, GetCurrentUserErrors, GetCurrentUserResponses, GetInstanceStatusData, GetInstanceStatusErrors, GetInstanceStatusResponses, GetLivezData, GetLivezErrors, GetLivezResponses, GetOrganizationData, GetOrganizationErrors, GetOrganizationResponses, GetReadyzData, GetReadyzErrors, GetReadyzResponses, ListOrganizationsData, ListOrganizationsErrors, ListOrganizationsResponses, LoginData, LoginErrors, LoginResponses, LogoutData, LogoutErrors, LogoutResponses, SetupInstanceData, SetupInstanceErrors, SetupInstanceResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -41,6 +41,20 @@ export const logout = <ThrowOnError extends boolean = false>(options?: Options<L
         }],
     url: '/api/v1/auth/logout',
     ...options
+});
+
+/**
+ * Claim the Instance and start a web User Session
+ *
+ * Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+ */
+export const setupInstance = <ThrowOnError extends boolean = false>(options: Options<SetupInstanceData, ThrowOnError>): RequestResult<SetupInstanceResponses, SetupInstanceErrors, ThrowOnError> => (options.client ?? client).post<SetupInstanceResponses, SetupInstanceErrors, ThrowOnError>({
+    url: '/api/v1/instance/setup',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
 });
 
 /**

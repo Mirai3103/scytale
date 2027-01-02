@@ -50,6 +50,10 @@ func (staticSessions) Authenticate(_ context.Context, token string) (identity.Se
 	}, nil
 }
 
+func (staticSessions) Setup(context.Context, identity.SetupInput) (identity.SetupResult, error) {
+	return identity.SetupResult{}, identity.ErrBootstrapTokenInvalid
+}
+
 func (s staticInstanceState) Initialized(context.Context) (bool, error) {
 	return s.initialized, s.err
 }

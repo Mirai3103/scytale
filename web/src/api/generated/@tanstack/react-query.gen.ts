@@ -3,8 +3,8 @@
 import { queryOptions, type UseMutationOptions } from '@tanstack/react-query';
 
 import { client } from '../client.gen';
-import { getCurrentUser, getInstanceStatus, getLivez, getOrganization, getReadyz, listOrganizations, login, logout, type Options } from '../sdk.gen';
-import type { GetCurrentUserData, GetCurrentUserError, GetCurrentUserResponse, GetInstanceStatusData, GetInstanceStatusError, GetInstanceStatusResponse, GetLivezData, GetLivezError, GetOrganizationData, GetOrganizationError, GetOrganizationResponse, GetReadyzData, GetReadyzError, ListOrganizationsData, ListOrganizationsError, ListOrganizationsResponse, LoginData, LoginError, LoginResponse, LogoutData, LogoutError, LogoutResponse } from '../types.gen';
+import { getCurrentUser, getInstanceStatus, getLivez, getOrganization, getReadyz, listOrganizations, login, logout, type Options, setupInstance } from '../sdk.gen';
+import type { GetCurrentUserData, GetCurrentUserError, GetCurrentUserResponse, GetInstanceStatusData, GetInstanceStatusError, GetInstanceStatusResponse, GetLivezData, GetLivezError, GetOrganizationData, GetOrganizationError, GetOrganizationResponse, GetReadyzData, GetReadyzError, ListOrganizationsData, ListOrganizationsError, ListOrganizationsResponse, LoginData, LoginError, LoginResponse, LogoutData, LogoutError, LogoutResponse, SetupInstanceData, SetupInstanceError, SetupInstanceResponse } from '../types.gen';
 
 /**
  * Sign in with email and password and start a web User Session
@@ -30,6 +30,25 @@ export const logoutMutation = (options?: Partial<Options<LogoutData>>): UseMutat
     const mutationOptions: UseMutationOptions<LogoutResponse, LogoutError, Options<LogoutData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await logout({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+/**
+ * Claim the Instance and start a web User Session
+ *
+ * Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+ */
+export const setupInstanceMutation = (options?: Partial<Options<SetupInstanceData>>): UseMutationOptions<SetupInstanceResponse, SetupInstanceError, Options<SetupInstanceData>> => {
+    const mutationOptions: UseMutationOptions<SetupInstanceResponse, SetupInstanceError, Options<SetupInstanceData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await setupInstance({
                 ...options,
                 ...fnOptions,
                 throwOnError: true

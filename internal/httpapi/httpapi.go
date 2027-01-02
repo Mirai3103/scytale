@@ -184,6 +184,7 @@ func New(opts Options) *API {
 	mux.HandleFunc("/", api.fallback)
 	registerHealth(api, opts.Health)
 	registerInstanceStatus(api, opts.Instance, opts.BootstrapTokenRequired)
+	registerInstanceSetup(api)
 	registerAuth(api)
 	registerOrganizations(api, opts.Organizations)
 
