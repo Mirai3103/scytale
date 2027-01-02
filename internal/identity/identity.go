@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/Mirai3103/scytale/internal/audit"
 	"github.com/Mirai3103/scytale/internal/identity/internal/db"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,14 +21,31 @@ const undefinedTableCode = "42P01"
 // listens before migrating, so public reads can race the first migration.
 var ErrInstanceStateMissing = errors.New("instance state is missing")
 
+// Options configures a Service. Bootstrap requires both Audit (which writes
+// the bootstrap Audit Events in the caller's transaction) and Tenancy (which
+// creates the Organization, its built-in Roles and its Membership in the same
+// transaction).
+type Options struct {
+	Audit   *audit.Service
+	Tenancy *tenancy.Service
+}
+
 // Service is the public interface of the identity module.
 type Service struct {
+	pool    *pgxpool.Pool
 	queries *db.Queries
+	audit   *audit.Service
+	tenancy *tenancy.Service
 }
 
 // New returns a Service backed by pool.
-func New(pool *pgxpool.Pool) *Service {
-	return &Service{queries: db.New(pool)}
+func New(pool *pgxpool.Pool, opts Options) *Service {
+	return &Service{
+		pool:    pool,
+		queries: db.New(pool),
+		audit:   opts.Audit,
+		tenancy: opts.Tenancy,
+	}
 }
 
 // Initialized reports whether the Instance has been claimed. It returns

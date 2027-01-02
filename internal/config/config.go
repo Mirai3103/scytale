@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -26,7 +27,8 @@ const (
 	envMigrateDatabaseURL     = "SCYTALE_MIGRATE_DATABASE_URL"
 	envRootKey                = "SCYTALE_ROOT_KEY" //nolint:gosec // setting name, not a credential value
 	envPublicURL              = "SCYTALE_PUBLIC_URL"
-	envBootstrapToken         = "SCYTALE_BOOTSTRAP_TOKEN" //nolint:gosec // setting name, not a credential value
+	envBootstrapToken         = "SCYTALE_BOOTSTRAP_TOKEN"    //nolint:gosec // setting name, not a credential value
+	envBootstrapPassword      = "SCYTALE_BOOTSTRAP_PASSWORD" //nolint:gosec // setting name, not a credential value
 	envCookieSecure           = "SCYTALE_COOKIE_SECURE"
 	envTrustedProxies         = "SCYTALE_TRUSTED_PROXIES"
 	envTrustedOrigins         = "SCYTALE_TRUSTED_ORIGINS"
@@ -122,6 +124,8 @@ var knownNames = map[string]struct{}{
 	envPublicURL:                       {},
 	envBootstrapToken:                  {},
 	envBootstrapToken + fileSuffix:     {},
+	envBootstrapPassword:               {},
+	envBootstrapPassword + fileSuffix:  {},
 	envCookieSecure:                    {},
 	envTrustedProxies:                  {},
 	envTrustedOrigins:                  {},
@@ -134,9 +138,52 @@ var knownNames = map[string]struct{}{
 	envTestDatabaseURL:                 {},
 }
 
+// BootstrapConfig is the validated configuration for the bootstrap command. It
+// needs only the database URL, the log level and the optional bootstrap
+// password, so it requires no server settings such as the Root Key or public
+// URL and never needs the bootstrap token.
+type BootstrapConfig struct {
+	DatabaseURL redact.Value
+	LogLevel    slog.Level
+	// Password is the password read from SCYTALE_BOOTSTRAP_PASSWORD or
+	// SCYTALE_BOOTSTRAP_PASSWORD_FILE.
+	Password redact.Value
+	// PasswordSetting names the environment setting that supplied Password
+	// (SCYTALE_BOOTSTRAP_PASSWORD or SCYTALE_BOOTSTRAP_PASSWORD_FILE), or is
+	// empty when neither was set. Naming the actual setting lets conflict errors
+	// point at the one the operator used; an explicitly empty value is still a
+	// chosen source.
+	PasswordSetting string
+}
+
+// maxBootstrapFileBytes caps how much of a file named by a bootstrap setting is
+// read. A valid password is at most 128 runes of 4 UTF-8 bytes each plus a line
+// ending; the cap leaves headroom and makes oversized password files fail
+// password validation as too long instead of reading an unbounded file.
+const maxBootstrapFileBytes = 4096
+
 // LoadServer reads the server configuration from the process environment.
 func LoadServer() (Config, []string, error) {
 	return ParseServer(os.Environ(), os.ReadFile)
+}
+
+// LoadBootstrap reads the bootstrap command configuration from the process
+// environment. Files named by bootstrap settings are read through a bounded
+// reader so a huge password or database URL file cannot exhaust memory.
+func LoadBootstrap() (BootstrapConfig, []string, error) {
+	return ParseBootstrap(os.Environ(), readBootstrapFile)
+}
+
+// readBootstrapFile reads a file named by a bootstrap setting, keeping at most
+// maxBootstrapFileBytes+1 bytes. The extra byte lets callers tell an oversized
+// file from one exactly at the cap.
+func readBootstrapFile(path string) ([]byte, error) {
+	file, err := os.Open(path) //nolint:gosec // opens the operator-supplied bootstrap setting file read-only
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	return io.ReadAll(io.LimitReader(file, maxBootstrapFileBytes+1))
 }
 
 // LoadMigrate reads the migrate command configuration from the process
@@ -480,6 +527,71 @@ func ParseMigrate(environ []string, readFile func(string) ([]byte, error)) (Migr
 		return cfg, warnings, &ConfigError{Problems: env.problems}
 	}
 	return cfg, warnings, nil
+}
+
+// ParseBootstrap builds the bootstrap command configuration from an
+// environment slice and file reader. It validates only the settings bootstrap
+// uses: SCYTALE_DATABASE_URL, SCYTALE_LOG_LEVEL and the optional
+// SCYTALE_BOOTSTRAP_PASSWORD (or its _FILE variant). The password value is
+// never trimmed; for a file only the single trailing line ending is removed.
+func ParseBootstrap(environ []string, readFile func(string) ([]byte, error)) (BootstrapConfig, []string, error) {
+	env := readEnvironment(environ, readFile)
+	cfg := BootstrapConfig{LogLevel: parseLogLevel(defaultLogLevel)}
+	var warnings []string
+
+	database, databaseWarnings := env.resolveDatabaseSetting(envDatabaseURL, true, true)
+	warnings = append(warnings, databaseWarnings...)
+	cfg.DatabaseURL = database.value
+
+	direct, hasDirect := env.values[envBootstrapPassword]
+	filePath, hasFile := env.values[envBootstrapPassword+fileSuffix]
+	switch {
+	case hasDirect && hasFile:
+		env.addProblem("%s: set either %s or %s, not both", envBootstrapPassword, envBootstrapPassword, envBootstrapPassword+fileSuffix)
+	case hasDirect:
+		cfg.Password = redact.New(direct)
+		cfg.PasswordSetting = envBootstrapPassword
+	case hasFile:
+		data, err := env.readFile(filePath)
+		if err != nil {
+			env.addProblem("%s: cannot read the file named by %s", envBootstrapPassword+fileSuffix, envBootstrapPassword+fileSuffix)
+		} else {
+			if len(data) > maxBootstrapFileBytes+1 {
+				data = data[:maxBootstrapFileBytes+1]
+			}
+			cfg.Password = redact.New(trimLineEnding(string(data)))
+			cfg.PasswordSetting = envBootstrapPassword + fileSuffix
+		}
+	}
+
+	if value, ok := env.resolve(envLogLevel, false); ok {
+		level, valid := parseLogLevelStrict(value)
+		if !valid {
+			env.addProblem("%s: must be debug, info, warn or error", envLogLevel)
+		} else {
+			cfg.LogLevel = level
+		}
+	}
+
+	warnings = env.warnings(warnings...)
+	if len(env.problems) > 0 {
+		return cfg, warnings, &ConfigError{Problems: env.problems}
+	}
+	return cfg, warnings, nil
+}
+
+// trimLineEnding removes at most one trailing line ending ("\r\n" or "\n")
+// from input read for a password. It never trims spaces or any other
+// character, so a password keeps leading and trailing whitespace exactly.
+func trimLineEnding(value string) string {
+	switch {
+	case strings.HasSuffix(value, "\r\n"):
+		return strings.TrimSuffix(value, "\r\n")
+	case strings.HasSuffix(value, "\n"):
+		return strings.TrimSuffix(value, "\n")
+	default:
+		return value
+	}
 }
 
 func present(values map[string]string, name string) bool {

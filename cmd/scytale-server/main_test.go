@@ -493,6 +493,9 @@ type binaryLogEntry struct {
 	Error              string `json:"error"`
 	Warning            string `json:"warning"`
 	AuditRetentionDays *int   `json:"audit_retention_days"`
+	UserID             string `json:"user_id"`
+	OrganizationID     string `json:"organization_id"`
+	OrganizationSlug   string `json:"organization_slug"`
 }
 
 type runningServer struct {
@@ -764,7 +767,7 @@ func databaseBeforeSchemaRelease(t *testing.T) string {
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate database: %v", err)
 	}
-	for _, table := range []string{"schema_release", "deks", "audit_log"} {
+	for _, table := range []string{"schema_release", "deks", "audit_log", "organization_membership_roles", "organization_memberships", "organization_roles", "organizations", "users"} {
 		if _, err := pool.Exec(ctx, `DROP TABLE `+table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}

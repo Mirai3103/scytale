@@ -48,9 +48,47 @@ type Instance struct {
 	InitializedAt pgtype.Timestamptz
 }
 
+type Organization struct {
+	ID        pgtype.UUID
+	Slug      string
+	Name      string
+	CreatedAt pgtype.Timestamptz
+}
+
+type OrganizationMembership struct {
+	ID             pgtype.UUID
+	OrganizationID pgtype.UUID
+	UserID         pgtype.UUID
+	CreatedAt      pgtype.Timestamptz
+}
+
+type OrganizationMembershipRole struct {
+	OrganizationID pgtype.UUID
+	MembershipID   pgtype.UUID
+	RoleID         pgtype.UUID
+}
+
+type OrganizationRole struct {
+	ID             pgtype.UUID
+	OrganizationID pgtype.UUID
+	Slug           string
+	Name           string
+	BuiltIn        bool
+	CreatedAt      pgtype.Timestamptz
+}
+
 type SchemaRelease struct {
 	Version        int64
 	Migration      string
 	MinimumRelease string
 	RecordedAt     pgtype.Timestamptz
+}
+
+type User struct {
+	ID              pgtype.UUID
+	Email           string
+	Name            string
+	PasswordHash    string
+	IsInstanceAdmin bool
+	CreatedAt       pgtype.Timestamptz
 }

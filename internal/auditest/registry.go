@@ -12,9 +12,9 @@
 // runs before Audit Event inserts are forced to fail so the producer can reach
 // the change under test (bootstrap, login and Organization creation may
 // themselves write Audit Events); a setup error fails the suite and is never
-// treated as a rolled-back change. Run then invokes the real producer with
-// every Audit Event insert forced to fail and must return the producer's
-// error, and Verify checks that the change rolled back. A catalog event whose
+// treated as a rolled-back change. Run then invokes the real producer with its
+// own Audit Event insert forced to fail and must return the producer's error,
+// and Verify checks that the change rolled back. A catalog event whose
 // producer arrives in a later ticket is registered as Pending with the reason
 // and no case; the producing ticket replaces it with a real case. CheckRegistry
 // fails when a catalog change event has no entry at all, so a new audited
@@ -31,13 +31,18 @@ import (
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/audit"
+	"github.com/Mirai3103/scytale/internal/identity"
+	"github.com/Mirai3103/scytale/internal/redact"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/Mirai3103/scytale/internal/testaudit"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Env is what the failure suite hands to a registered case. Pool is connected
 // to a fresh copy of the migrated test database. During Setup every Audit
-// Event insert still works; from Run onwards every insert fails.
+// Event insert still works; from Run onwards inserts of the registered event
+// type fail while other event types still insert.
 type Env struct {
 	T           *testing.T
 	Pool        *pgxpool.Pool
@@ -57,7 +62,9 @@ type Entry struct {
 	// setup error fails the test; it is never counted as a rolled-back change.
 	Setup func(ctx context.Context, env Env) error
 	// Run invokes the real producer with Audit Event inserts forced to fail.
-	// It must return the producer's error (the rolled-back change).
+	// It must return the producer's error (the rolled-back change), and the
+	// suite requires that error to be the forced Audit Event insert failure for
+	// this event type, so a producer that fails earlier cannot pass.
 	Run func(ctx context.Context, env Env) error
 	// Verify checks that nothing from the change committed.
 	Verify func(ctx context.Context, env Env) error
@@ -72,12 +79,12 @@ var Registry = map[audit.EventType]Entry{
 		Verify: verifyPartitionDroppedRolledBack,
 	},
 	audit.TypeInstanceBootstrapped: {
-		Pending: true,
-		Reason:  "producer arrives with Instance bootstrap (identity)",
+		Run:    runInstanceBootstrapped,
+		Verify: verifyInstanceBootstrappedRolledBack,
 	},
 	audit.TypeOrganizationCreated: {
-		Pending: true,
-		Reason:  "producer arrives with Instance bootstrap (tenancy)",
+		Run:    runOrganizationCreated,
+		Verify: verifyOrganizationCreatedRolledBack,
 	},
 	audit.TypeUserLogin: {
 		Pending: true,
@@ -142,27 +149,140 @@ func CheckRegistry(entries map[audit.EventType]Entry) error {
 	return errors.New(strings.Join(problems, "; "))
 }
 
-// ForceInsertFailure makes every Audit Event insert in this test's own
-// database fail by installing a BEFORE INSERT row trigger on the partitioned
-// audit_log parent. PostgreSQL clones the trigger to existing and future
-// partitions, so partition maintenance also fails when it tries to record
-// audit_log.partition_dropped.
-func ForceInsertFailure(t *testing.T, pool *pgxpool.Pool) {
+// ForceInsertFailure makes inserts of eventType fail in this test's own
+// database by installing a BEFORE INSERT row trigger on the partitioned
+// audit_log parent. The trigger only raises for eventType, so a producer that
+// writes another Audit Event first (bootstrap writes organization.created
+// before instance.bootstrapped) still reaches the event under test, and the
+// failure really happens on that event. PostgreSQL clones the trigger to
+// existing and future partitions, so partition maintenance also fails when it
+// tries to record audit_log.partition_dropped.
+func ForceInsertFailure(t *testing.T, pool *pgxpool.Pool, eventType audit.EventType) {
 	t.Helper()
+	if strings.TrimSpace(string(eventType)) == "" {
+		t.Fatal("install forced audit insert failure: event type is empty")
+	}
 	ctx := context.Background()
 	statements := []string{
 		`CREATE OR REPLACE FUNCTION audit_test_fail_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 		 BEGIN
-		   RAISE EXCEPTION 'audit insert forced to fail by the audited-change failure suite';
+		   IF NEW.event_type = TG_ARGV[0] THEN
+		     RAISE EXCEPTION ` + sqlLiteral(forcedInsertFailurePrefix+"%") + `, NEW.event_type;
+		   END IF;
+		   RETURN NEW;
 		 END $$`,
 		`CREATE TRIGGER audit_test_fail_insert BEFORE INSERT ON audit_log
-		 FOR EACH ROW EXECUTE FUNCTION audit_test_fail_insert()`,
+		 FOR EACH ROW EXECUTE FUNCTION audit_test_fail_insert(` + sqlLiteral(string(eventType)) + `)`,
 	}
 	for _, statement := range statements {
 		if _, err := pool.Exec(ctx, statement); err != nil {
 			t.Fatalf("install forced audit insert failure: %v", err)
 		}
 	}
+}
+
+// forcedInsertFailurePrefix begins the exception message the trigger installed
+// by ForceInsertFailure raises for its event type. The trigger formats the
+// message as this prefix followed by NEW.event_type.
+const forcedInsertFailurePrefix = "audit insert forced to fail by the audited-change failure suite for "
+
+// IsForcedInsertFailure reports whether err is the exception raised by the
+// trigger ForceInsertFailure installed for eventType. The audited-change
+// failure suite requires every registered case to fail with this error, so a
+// producer that fails earlier (validation, lookup or miswiring) cannot pass as
+// a rolled-back change.
+func IsForcedInsertFailure(err error, eventType audit.EventType) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) &&
+		pgErr.Code == "P0001" &&
+		pgErr.Message == forcedInsertFailurePrefix+string(eventType)
+}
+
+// sqlLiteral quotes a string as a PostgreSQL string literal.
+func sqlLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+// bootstrapAuditService returns the audit Service the producers write through.
+// The failure suite forces the registered event's insert to fail after Setup,
+// so the producer's transaction must roll back.
+func bootstrapAuditService(env Env) *audit.Service {
+	return audit.New(env.Pool, audit.Options{})
+}
+
+// runInstanceBootstrapped runs the real Instance bootstrap, which claims the
+// Instance, creates the User, Organization, Membership and both Audit Events
+// in one transaction.
+func runInstanceBootstrapped(ctx context.Context, env Env) error {
+	auditService := bootstrapAuditService(env)
+	service := identity.New(env.Pool, identity.Options{
+		Audit:   auditService,
+		Tenancy: tenancy.New(env.Pool, tenancy.Options{Audit: auditService}),
+	})
+	_, err := service.Bootstrap(ctx, identity.BootstrapInput{
+		Name:             "Ada Lovelace",
+		Email:            "ada@example.com",
+		Password:         redact.New("bootstrap password 1"),
+		OrganizationName: "Acme Corp",
+		Actor:            audit.Actor{Kind: audit.ActorServerOperator},
+	})
+	return err
+}
+
+func verifyInstanceBootstrappedRolledBack(ctx context.Context, env Env) error {
+	var initializedIsNull bool
+	if err := env.Pool.QueryRow(ctx, `SELECT initialized_at IS NULL FROM instance`).Scan(&initializedIsNull); err != nil {
+		return fmt.Errorf("read Instance state: %w", err)
+	}
+	if !initializedIsNull {
+		return errors.New("the Instance stayed claimed although the audit insert failed")
+	}
+	return requireEmptyBootstrapTables(ctx, env)
+}
+
+// runOrganizationCreated runs the real Organization creation producer inside a
+// transaction; the audit insert for organization.created is forced to fail.
+func runOrganizationCreated(ctx context.Context, env Env) error {
+	auditService := bootstrapAuditService(env)
+	service := tenancy.New(env.Pool, tenancy.Options{Audit: auditService})
+	tx, err := env.Pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin organization transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = service.CreateOrganization(ctx, tx, tenancy.CreateOrganizationInput{
+		Name:  "Acme Corp",
+		Actor: audit.Actor{Kind: audit.ActorServerOperator},
+	})
+	return err
+}
+
+func verifyOrganizationCreatedRolledBack(ctx context.Context, env Env) error {
+	return requireEmptyBootstrapTables(ctx, env)
+}
+
+// requireEmptyBootstrapTables checks that bootstrap and Organization creation
+// left no rows behind after a failed Audit Event insert.
+func requireEmptyBootstrapTables(ctx context.Context, env Env) error {
+	for _, table := range []string{
+		"users",
+		"organizations",
+		"organization_roles",
+		"organization_memberships",
+		"organization_membership_roles",
+	} {
+		var count int
+		if err := env.Pool.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&count); err != nil {
+			return fmt.Errorf("count %s: %w", table, err)
+		}
+		if count != 0 {
+			return fmt.Errorf("%s has %d rows after the failed audit insert; the change did not roll back", table, count)
+		}
+	}
+	if rows := testaudit.Rows(env.T, env.Pool); len(rows) != 0 {
+		return fmt.Errorf("found %d audit events after a failed audit insert, want 0", len(rows))
+	}
+	return nil
 }
 
 func runPartitionDropped(ctx context.Context, env Env) error {

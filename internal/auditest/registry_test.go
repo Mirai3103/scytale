@@ -34,8 +34,10 @@ func openPool(t *testing.T, databaseURL string) *pgxpool.Pool {
 
 // runRegisteredCase runs one registered failure case: Setup first (with Audit
 // Event inserts still working), then ForceInsertFailure, then Run must fail
-// and Verify must confirm the rollback. It returns an error instead of calling
-// t.Fatal so tests can prove that setup errors and false passes are rejected.
+// with the forced Audit Event insert error and Verify must confirm the
+// rollback. It returns an error instead of calling t.Fatal so tests can prove
+// that setup errors, failures before the audit insert and false passes are
+// rejected.
 func runRegisteredCase(t *testing.T, eventType audit.EventType, entry auditest.Entry) error {
 	t.Helper()
 	ctx := context.Background()
@@ -52,9 +54,13 @@ func runRegisteredCase(t *testing.T, eventType audit.EventType, entry auditest.E
 			return fmt.Errorf("setup for %s failed before Audit Event inserts were forced to fail: %w", eventType, err)
 		}
 	}
-	auditest.ForceInsertFailure(t, pool)
-	if err := entry.Run(ctx, env); err == nil {
+	auditest.ForceInsertFailure(t, pool, eventType)
+	runErr := entry.Run(ctx, env)
+	if runErr == nil {
 		return fmt.Errorf("%s: change succeeded although the audit insert was forced to fail; want the change to fail closed", eventType)
+	}
+	if !auditest.IsForcedInsertFailure(runErr, eventType) {
+		return fmt.Errorf("%s: change failed without reaching its forced Audit Event insert failure: %w", eventType, runErr)
 	}
 	if err := entry.Verify(ctx, env); err != nil {
 		return fmt.Errorf("%s: verify rollback: %w", eventType, err)
@@ -106,8 +112,23 @@ func TestAuditedChangeFailureSuiteRunsSetupBeforeArmingInsertFailure(t *testing.
 			setupRows = len(testaudit.Rows(env.T, env.Pool))
 			return nil
 		},
-		Run: func(context.Context, auditest.Env) error {
-			return errors.New("change failed because the audit insert failed")
+		Run: func(ctx context.Context, env auditest.Env) error {
+			// Write a real Audit Event so the failure comes from the forced
+			// trigger, exactly as a registered producer's does.
+			svc := audit.New(env.Pool, audit.Options{})
+			tx, err := env.Pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			event := audit.UserLogout{Snapshot: audit.Snapshot{
+				Outcome:    audit.OutcomeSuccess,
+				Scope:      audit.Scope{Kind: audit.ScopeInstance},
+				Actor:      audit.Actor{Kind: audit.ActorUser, ID: setupUserID, Name: "ada@example.com"},
+				Target:     audit.Target{ID: setupUserID, Name: "ada@example.com"},
+				Credential: audit.CredentialWebSession,
+			}}
+			return svc.WriteChange(ctx, tx, event)
 		},
 		Verify: func(ctx context.Context, env auditest.Env) error {
 			if rows := testaudit.Rows(env.T, env.Pool); len(rows) != setupRows {
@@ -121,6 +142,28 @@ func TestAuditedChangeFailureSuiteRunsSetupBeforeArmingInsertFailure(t *testing.
 	}
 	if setupRows != 1 {
 		t.Fatalf("setup wrote %d Audit Events, want 1", setupRows)
+	}
+}
+
+func TestAuditedChangeFailureSuiteRejectsFailuresBeforeTheAuditInsert(t *testing.T) {
+	earlyErr := errors.New("change failed during validation before the audit insert")
+	verifyCalled := false
+	entry := auditest.Entry{
+		Run: func(context.Context, auditest.Env) error { return earlyErr },
+		Verify: func(context.Context, auditest.Env) error {
+			verifyCalled = true
+			return nil
+		},
+	}
+	err := runRegisteredCase(t, audit.TypeUserLogout, entry)
+	if !errors.Is(err, earlyErr) {
+		t.Fatalf("runRegisteredCase() error = %v, want it to wrap the early failure", err)
+	}
+	if !strings.Contains(err.Error(), "forced Audit Event insert failure") {
+		t.Errorf("runRegisteredCase() error = %q, want it to name the missing forced failure", err)
+	}
+	if verifyCalled {
+		t.Error("Verify was called after a failure that was not the forced audit insert")
 	}
 }
 
@@ -151,6 +194,67 @@ func TestAuditedChangeFailureSuiteSetupErrorFailsInsteadOfCountingAsRollback(t *
 	}
 	if verifyCalled {
 		t.Error("Verify was called after Setup failed")
+	}
+}
+
+// TestForceInsertFailureOnlyFailsTheChosenEvent proves the failure trigger is
+// scoped to one Audit Event type: a producer that writes another type first
+// (bootstrap writes organization.created before instance.bootstrapped) still
+// reaches the event under test, and only that insert fails.
+func TestForceInsertFailureOnlyFailsTheChosenEvent(t *testing.T) {
+	ctx := context.Background()
+	databaseURL := testdb.URL(t)
+	pool := openPool(t, databaseURL)
+	if err := audit.New(pool, audit.Options{}).EnsurePartitions(ctx); err != nil {
+		t.Fatalf("ensure partitions: %v", err)
+	}
+	auditest.ForceInsertFailure(t, pool, audit.TypeInstanceBootstrapped)
+	service := audit.New(pool, audit.Options{})
+
+	organizationID := "0192f3a4-5b6c-7d8e-9f00-112233445566"
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin organization transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := service.WriteChange(ctx, tx, audit.OrganizationCreated{
+		Snapshot: audit.Snapshot{
+			Outcome: audit.OutcomeSuccess,
+			Scope:   audit.Scope{Kind: audit.ScopeInstance},
+			Actor:   audit.Actor{Kind: audit.ActorServerOperator},
+			Target:  audit.Target{ID: organizationID, Name: "Acme Corp"},
+		},
+		Slug: "acme-corp",
+	}); err != nil {
+		t.Fatalf("organization.created insert should not be forced to fail: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit organization.created: %v", err)
+	}
+
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin bootstrap transaction: %v", err)
+	}
+	defer func() { _ = tx2.Rollback(ctx) }()
+	err = service.WriteChange(ctx, tx2, audit.InstanceBootstrapped{
+		Snapshot: audit.Snapshot{
+			Outcome: audit.OutcomeSuccess,
+			Scope:   audit.Scope{Kind: audit.ScopeInstance},
+			Actor:   audit.Actor{Kind: audit.ActorServerOperator},
+		},
+	})
+	if err == nil {
+		t.Fatal("instance.bootstrapped insert succeeded, want the forced failure")
+	}
+	if !auditest.IsForcedInsertFailure(err, audit.TypeInstanceBootstrapped) {
+		t.Fatalf("instance.bootstrapped error = %v, want the forced failure for instance.bootstrapped", err)
+	}
+	if auditest.IsForcedInsertFailure(err, audit.TypeOrganizationCreated) {
+		t.Error("IsForcedInsertFailure() matched organization.created for an instance.bootstrapped failure")
+	}
+	if rows := testaudit.Rows(t, pool); len(rows) != 1 || rows[0].EventType != string(audit.TypeOrganizationCreated) {
+		t.Fatalf("audit rows = %+v, want only the organization.created row", rows)
 	}
 }
 

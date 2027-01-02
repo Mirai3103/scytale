@@ -18,7 +18,7 @@ func TestInitializedReadsStoredInstanceState(t *testing.T) {
 		t.Fatalf("open pool: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	service := identity.New(pool)
+	service := identity.New(pool, identity.Options{})
 
 	initialized, err := service.Initialized(ctx)
 	if err != nil {
@@ -52,7 +52,7 @@ func TestInitializedReturnsInstanceStateMissingWithoutRow(t *testing.T) {
 		t.Fatalf("delete Instance state: %v", err)
 	}
 
-	_, err = identity.New(pool).Initialized(ctx)
+	_, err = identity.New(pool, identity.Options{}).Initialized(ctx)
 	if !errors.Is(err, identity.ErrInstanceStateMissing) {
 		t.Fatalf("Initialized() error = %v, want ErrInstanceStateMissing", err)
 	}
@@ -62,7 +62,7 @@ func TestInitializedReturnsInstanceStateMissingOnUnmigratedDatabase(t *testing.T
 	ctx := context.Background()
 	pool := testdb.OpenEmpty(t)
 
-	_, err := identity.New(pool).Initialized(ctx)
+	_, err := identity.New(pool, identity.Options{}).Initialized(ctx)
 	if !errors.Is(err, identity.ErrInstanceStateMissing) {
 		t.Fatalf("Initialized() error = %v, want ErrInstanceStateMissing", err)
 	}

@@ -105,7 +105,7 @@ func TestWriteChangeCommitsAndRollsBackWithCallerTransaction(t *testing.T) {
 func TestWriteChangeFailedInsertAbortsCallerTransaction(t *testing.T) {
 	ctx := context.Background()
 	svc, pool, _, _ := setupService(t, time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC), 365)
-	auditest.ForceInsertFailure(t, pool)
+	auditest.ForceInsertFailure(t, pool, audit.TypeUserLogout)
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -136,7 +136,7 @@ func TestWriteChangeFailedInsertAbortsCallerTransaction(t *testing.T) {
 func TestWriteFailureLogsJSONWithoutSecretsWhenWriteFails(t *testing.T) {
 	ctx := context.Background()
 	svc, pool, _, logs := setupService(t, time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC), 365)
-	auditest.ForceInsertFailure(t, pool)
+	auditest.ForceInsertFailure(t, pool, audit.TypeUserLogin)
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
 
@@ -564,7 +564,7 @@ func TestWriteFailureRecoversWhenImmediateInsertFails(t *testing.T) {
 
 	t.Run("repeats after a transient failure are summarized together", func(t *testing.T) {
 		svc, pool, clock, logs := setupService(t, time.Date(2026, 1, 10, 10, 0, 10, 0, time.UTC), 365)
-		auditest.ForceInsertFailure(t, pool)
+		auditest.ForceInsertFailure(t, pool, audit.TypeUserLogin)
 		failure := loginFailure(audit.Actor{Kind: audit.ActorUnauthenticated}, audit.Target{Name: audit.TargetUnknownAccount}, "198.51.100.1")
 		if err := svc.WriteFailure(ctx, failure); err != nil {
 			t.Fatalf("WriteFailure() error = %v, want nil", err)
@@ -596,7 +596,7 @@ func TestWriteFailureRecoversWhenImmediateInsertFails(t *testing.T) {
 
 	t.Run("a single failed immediate write is recovered on shutdown", func(t *testing.T) {
 		svc, pool, _, _ := setupService(t, time.Date(2026, 1, 10, 10, 0, 10, 0, time.UTC), 365)
-		auditest.ForceInsertFailure(t, pool)
+		auditest.ForceInsertFailure(t, pool, audit.TypeUserLogin)
 		failure := loginFailure(audit.Actor{Kind: audit.ActorUnauthenticated}, audit.Target{Name: audit.TargetUnknownAccount}, "198.51.100.1")
 		if err := svc.WriteFailure(ctx, failure); err != nil {
 			t.Fatalf("WriteFailure() error = %v, want nil", err)

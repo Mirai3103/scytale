@@ -377,7 +377,7 @@ func setupRetentionScenario(t *testing.T) (*audit.Service, *pgxpool.Pool, *fakeC
 func TestPartitionDropRollsBackWhenAuditInsertFails(t *testing.T) {
 	ctx := context.Background()
 	svc, pool, _ := setupRetentionScenario(t)
-	auditest.ForceInsertFailure(t, pool)
+	auditest.ForceInsertFailure(t, pool, audit.TypeAuditPartitionDropped)
 
 	if err := svc.Tick(ctx); err == nil {
 		t.Fatal("Tick() error = nil although the audit insert was forced to fail")
