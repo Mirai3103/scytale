@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Mirai3103/scytale/internal/keyring"
+	"github.com/Mirai3103/scytale/internal/keyring/aad"
 )
 
 func TestNewRootKeyDerivesDeterministicKEKID(t *testing.T) {
@@ -21,7 +22,7 @@ func TestNewRootKeyDerivesDeterministicKEKID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRootKey: %v", err)
 	}
-	const want = "local:c7979a3a4043b617"
+	const want = "local:3be6e0f5f7ca1401"
 	if got := key.KEKID(); got != want {
 		t.Fatalf("KEKID() = %q, want permanent %q", got, want)
 	}
@@ -74,7 +75,7 @@ func TestRootKeyFormattingNeverPrintsKeyMaterial(t *testing.T) {
 		string(raw),
 		hex.EncodeToString(raw),
 		base64.StdEncoding.EncodeToString(raw),
-		"c7979a3a4043b617", // the derived fingerprint is the only safe value
+		"3be6e0f5f7ca1401", // the derived fingerprint is the only safe value
 	}
 	for _, formatted := range forms {
 		for _, secret := range secrets {
@@ -127,7 +128,7 @@ func TestLocalKeyWrapperRoundTrip(t *testing.T) {
 		t.Errorf("CurrentKEKID() = %q, want %q", wrapper.CurrentKEKID(), rootKey.KEKID())
 	}
 	dek := bytes.Repeat([]byte{0x77}, 32)
-	wrapped, err := wrapper.WrapDEK(context.Background(), rootKey.KEKID(), "system", 1, dek)
+	wrapped, err := wrapper.WrapDEK(context.Background(), dek, rootKey.KEKID(), 1, systemWrapFields(1)...)
 	if err != nil {
 		t.Fatalf("WrapDEK: %v", err)
 	}
@@ -137,14 +138,14 @@ func TestLocalKeyWrapperRoundTrip(t *testing.T) {
 	if wrapped[0] != 1 || wrapped[1] != 0 || wrapped[4] != 1 {
 		t.Errorf("wrapped DEK header = %x, want format 1 and dek_version 1", wrapped[:5])
 	}
-	second, err := wrapper.WrapDEK(context.Background(), rootKey.KEKID(), "system", 1, dek)
+	second, err := wrapper.WrapDEK(context.Background(), dek, rootKey.KEKID(), 1, systemWrapFields(1)...)
 	if err != nil {
 		t.Fatalf("second WrapDEK: %v", err)
 	}
 	if bytes.Equal(wrapped, second) {
 		t.Fatal("wrapping the same DEK twice produced the same envelope")
 	}
-	got, err := wrapper.UnwrapDEK(context.Background(), rootKey.KEKID(), "system", 1, wrapped)
+	got, err := wrapper.UnwrapDEK(context.Background(), wrapped, rootKey.KEKID(), 1, systemWrapFields(1)...)
 	if err != nil {
 		t.Fatalf("UnwrapDEK: %v", err)
 	}
@@ -168,12 +169,18 @@ func TestLocalKeyWrapperErrors(t *testing.T) {
 		t.Fatalf("NewLocalKeyWrapper: %v", err)
 	}
 	dek := bytes.Repeat([]byte{0x33}, 32)
-	wrapped, err := wrapper.WrapDEK(context.Background(), firstKey.KEKID(), "system", 1, dek)
+	wrapped, err := wrapper.WrapDEK(context.Background(), dek, firstKey.KEKID(), 1, systemWrapFields(1)...)
 	if err != nil {
 		t.Fatalf("WrapDEK: %v", err)
 	}
+	if !wrapper.HasKey(firstKey.KEKID()) {
+		t.Fatal("HasKey(first) = false, want true")
+	}
+	if wrapper.HasKey("local:0000000000000000") {
+		t.Fatal("HasKey(unknown) = true, want false")
+	}
 
-	if _, err := wrapper.WrapDEK(context.Background(), "local:0000000000000000", "system", 1, dek); err == nil {
+	if _, err := wrapper.WrapDEK(context.Background(), dek, "local:0000000000000000", 1, systemWrapFields(1)...); err == nil {
 		t.Fatal("WrapDEK under an unknown kek_id succeeded")
 	} else {
 		var missing *keyring.MissingKeyError
@@ -183,7 +190,7 @@ func TestLocalKeyWrapperErrors(t *testing.T) {
 			t.Errorf("MissingKeyError.KEKID = %q", missing.KEKID)
 		}
 	}
-	if _, err := wrapper.UnwrapDEK(context.Background(), "local:0000000000000000", "system", 1, wrapped); err == nil {
+	if _, err := wrapper.UnwrapDEK(context.Background(), wrapped, "local:0000000000000000", 1, systemWrapFields(1)...); err == nil {
 		t.Fatal("UnwrapDEK under an unknown kek_id succeeded")
 	} else {
 		var missing *keyring.MissingKeyError
@@ -191,16 +198,46 @@ func TestLocalKeyWrapperErrors(t *testing.T) {
 			t.Errorf("UnwrapDEK unknown kek_id error = %v, want MissingKeyError naming the kek_id", err)
 		}
 	}
-	if _, err := wrapper.UnwrapDEK(context.Background(), secondKey.KEKID(), "system", 1, wrapped); err == nil {
+	if _, err := wrapper.UnwrapDEK(context.Background(), wrapped, secondKey.KEKID(), 1, systemWrapFields(1)...); err == nil {
 		t.Fatal("UnwrapDEK with a held but wrong kek_id succeeded")
 	}
-	if _, err := wrapper.WrapDEK(context.Background(), firstKey.KEKID(), "system", 1, make([]byte, 31)); !errors.Is(err, keyring.ErrInvalidDEK) {
+	if _, err := wrapper.WrapDEK(context.Background(), make([]byte, 31), firstKey.KEKID(), 1, systemWrapFields(1)...); !errors.Is(err, keyring.ErrInvalidDEK) {
 		t.Errorf("WrapDEK(31 bytes) error = %v, want ErrInvalidDEK", err)
 	}
-	if _, err := wrapper.UnwrapDEK(context.Background(), firstKey.KEKID(), "system", 2, wrapped); err == nil {
+	if _, err := wrapper.UnwrapDEK(context.Background(), wrapped, firstKey.KEKID(), 2, systemWrapFields(2)...); err == nil {
 		t.Fatal("UnwrapDEK under a different dek_version succeeded")
 	}
-	if _, err := wrapper.UnwrapDEK(context.Background(), firstKey.KEKID(), "project", 1, wrapped); err == nil {
+	if _, err := wrapper.UnwrapDEK(context.Background(), wrapped, firstKey.KEKID(), 1, wrapFields("project", 1)...); err == nil {
 		t.Fatal("UnwrapDEK under a different purpose succeeded")
+	}
+}
+
+func TestLocalKeyWrapperBindsCallerSuppliedAADFields(t *testing.T) {
+	t.Parallel()
+	rootKey, err := keyring.NewRootKey(bytes.Repeat([]byte{0x23}, 32))
+	if err != nil {
+		t.Fatalf("NewRootKey: %v", err)
+	}
+	wrapper, err := keyring.NewLocalKeyWrapper(rootKey)
+	if err != nil {
+		t.Fatalf("NewLocalKeyWrapper: %v", err)
+	}
+	dek := bytes.Repeat([]byte{0x45}, 32)
+	scope := []aad.Field{aad.Text("project"), aad.Text("org-1"), aad.Text("project-1"), aad.Uint32(1)}
+	wrapped, err := wrapper.WrapDEK(context.Background(), dek, rootKey.KEKID(), 1, scope...)
+	if err != nil {
+		t.Fatalf("WrapDEK: %v", err)
+	}
+	if got, err := wrapper.UnwrapDEK(context.Background(), wrapped, rootKey.KEKID(), 1, scope...); err != nil {
+		t.Fatalf("UnwrapDEK same AAD: %v", err)
+	} else if !bytes.Equal(got, dek) {
+		t.Fatalf("UnwrapDEK = %x, want %x", got, dek)
+	}
+	otherScope := []aad.Field{aad.Text("project"), aad.Text("org-2"), aad.Text("project-1"), aad.Uint32(1)}
+	if _, err := wrapper.UnwrapDEK(context.Background(), wrapped, rootKey.KEKID(), 1, otherScope...); err == nil {
+		t.Fatal("UnwrapDEK succeeded with a different caller AAD field")
+	}
+	if _, err := wrapper.UnwrapDEK(context.Background(), wrapped, rootKey.KEKID(), 1, systemWrapFields(1)...); err == nil {
+		t.Fatal("UnwrapDEK succeeded with the System DEK AAD fields for a scoped row")
 	}
 }

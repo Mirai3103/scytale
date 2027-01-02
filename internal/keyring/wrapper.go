@@ -2,7 +2,6 @@ package keyring
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 
@@ -18,13 +17,23 @@ var ErrInvalidDEK = errors.New("DEK must be 32 bytes")
 // kek_id, the Root Key's deterministic fingerprint, so adding a previous Root
 // Key during rotation changes no stored data. The local implementation uses
 // Root Key bytes directly; an external KMS can implement the same interface.
+//
+// WrapDEK and UnwrapDEK take the ordered wrapping AAD fields from their
+// caller; the keyring service builds purpose and dek_version now and adds
+// org_id and project_id for Project DEKs later. The local implementation binds
+// the 37-byte envelope header prefix plus those fields, and an external KMS
+// provider receives the same AAD context.
 type KeyWrapper interface {
 	// CurrentKEKID returns the kek_id new DEKs are wrapped under.
 	CurrentKEKID() string
-	// WrapDEK wraps dek for purpose and dekVersion under kekID.
-	WrapDEK(ctx context.Context, kekID, purpose string, dekVersion uint32, dek []byte) ([]byte, error)
-	// UnwrapDEK unwraps a wrapped DEK for purpose and dekVersion under kekID.
-	UnwrapDEK(ctx context.Context, kekID, purpose string, dekVersion uint32, wrapped []byte) ([]byte, error)
+	// HasKey reports whether a key with kekID is held by the keyring.
+	HasKey(kekID string) bool
+	// WrapDEK wraps dek under kekID with dekVersion and the caller's ordered
+	// wrapping AAD fields.
+	WrapDEK(ctx context.Context, dek []byte, kekID string, dekVersion uint32, fields ...aad.Field) ([]byte, error)
+	// UnwrapDEK unwraps wrapped under kekID with dekVersion and the caller's
+	// ordered wrapping AAD fields.
+	UnwrapDEK(ctx context.Context, wrapped []byte, kekID string, dekVersion uint32, fields ...aad.Field) ([]byte, error)
 }
 
 // MissingKeyError reports that no Root Key in the keyring has the kek_id a DEK
@@ -46,7 +55,7 @@ type LocalKeyWrapper struct {
 // NewLocalKeyWrapper returns a KeyWrapper holding current and, during Root
 // Key rotation, the previous Root Keys.
 func NewLocalKeyWrapper(current RootKey, previous ...RootKey) (*LocalKeyWrapper, error) {
-	if current.kekID == "" {
+	if current.kekID == "" || current.bytes == nil {
 		return nil, ErrInvalidRootKey
 	}
 	wrapper := &LocalKeyWrapper{
@@ -55,7 +64,7 @@ func NewLocalKeyWrapper(current RootKey, previous ...RootKey) (*LocalKeyWrapper,
 	}
 	wrapper.keys[current.kekID] = current
 	for _, key := range previous {
-		if key.kekID == "" {
+		if key.kekID == "" || key.bytes == nil {
 			return nil, ErrInvalidRootKey
 		}
 		if _, exists := wrapper.keys[key.kekID]; exists {
@@ -71,9 +80,14 @@ func (w *LocalKeyWrapper) CurrentKEKID() string {
 	return w.current
 }
 
-// WrapDEK wraps dek under kekID with the wrapping domain's AAD fields:
-// purpose, then dek_version.
-func (w *LocalKeyWrapper) WrapDEK(_ context.Context, kekID, purpose string, dekVersion uint32, dek []byte) ([]byte, error) {
+// HasKey reports whether a Root Key with kekID is held in memory.
+func (w *LocalKeyWrapper) HasKey(kekID string) bool {
+	_, ok := w.keys[kekID]
+	return ok
+}
+
+// WrapDEK wraps dek under kekID with the caller's ordered wrapping AAD fields.
+func (w *LocalKeyWrapper) WrapDEK(_ context.Context, dek []byte, kekID string, dekVersion uint32, fields ...aad.Field) ([]byte, error) {
 	key, ok := w.keys[kekID]
 	if !ok {
 		return nil, &MissingKeyError{KEKID: kekID}
@@ -81,22 +95,22 @@ func (w *LocalKeyWrapper) WrapDEK(_ context.Context, kekID, purpose string, dekV
 	if len(dek) != keySize {
 		return nil, ErrInvalidDEK
 	}
-	wrapped, err := seal(key.bytes[:], wrapInfo, dekVersion, dek, wrapAAD(purpose, dekVersion), rand.Reader)
+	wrapped, err := seal(key.bytes[:], wrapInfo, dekVersion, dek, fields)
 	if err != nil {
 		return nil, fmt.Errorf("wrap DEK: %w", err)
 	}
 	return wrapped, nil
 }
 
-// UnwrapDEK unwraps wrapped under kekID. A wrong kek_id, a modified envelope,
-// an AAD mismatch, or a payload envelope passed instead of a wrapped DEK all
-// fail authentication.
-func (w *LocalKeyWrapper) UnwrapDEK(_ context.Context, kekID, purpose string, dekVersion uint32, wrapped []byte) ([]byte, error) {
+// UnwrapDEK unwraps wrapped under kekID using the caller's ordered wrapping
+// AAD fields. A wrong kek_id, a modified envelope, an AAD mismatch, or a
+// payload envelope passed instead of a wrapped DEK all fail authentication.
+func (w *LocalKeyWrapper) UnwrapDEK(_ context.Context, wrapped []byte, kekID string, dekVersion uint32, fields ...aad.Field) ([]byte, error) {
 	key, ok := w.keys[kekID]
 	if !ok {
 		return nil, &MissingKeyError{KEKID: kekID}
 	}
-	dek, envelopeVersion, err := open(key.bytes[:], wrapInfo, wrapped, wrapAAD(purpose, dekVersion))
+	dek, envelopeVersion, err := open(key.bytes[:], wrapInfo, wrapped, fields)
 	if err != nil {
 		return nil, fmt.Errorf("unwrap DEK: %w", err)
 	}
@@ -107,10 +121,4 @@ func (w *LocalKeyWrapper) UnwrapDEK(_ context.Context, kekID, purpose string, de
 		return nil, ErrInvalidDEK
 	}
 	return dek, nil
-}
-
-// wrapAAD is the fixed wrapping AAD field order: purpose, dek_version. Project
-// DEKs add org_id and project_id between purpose and dek_version in milestone 2.
-func wrapAAD(purpose string, dekVersion uint32) []aad.Field {
-	return []aad.Field{aad.Text(purpose), aad.Uint32(dekVersion)}
 }

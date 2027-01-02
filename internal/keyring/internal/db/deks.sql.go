@@ -55,32 +55,25 @@ func (q *Queries) InsertDEK(ctx context.Context, arg InsertDEKParams) error {
 	return err
 }
 
-const listDEKs = `-- name: ListDEKs :many
-SELECT id, purpose, kek_id, dek_version, wrapped_dek, created_at
+const listDistinctKEKIDs = `-- name: ListDistinctKEKIDs :many
+SELECT DISTINCT kek_id
 FROM deks
-ORDER BY created_at, id
+ORDER BY kek_id
 `
 
-func (q *Queries) ListDEKs(ctx context.Context) ([]Dek, error) {
-	rows, err := q.db.Query(ctx, listDEKs)
+func (q *Queries) ListDistinctKEKIDs(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDistinctKEKIDs)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []Dek
+	var items []string
 	for rows.Next() {
-		var i Dek
-		if err := rows.Scan(
-			&i.ID,
-			&i.Purpose,
-			&i.KekID,
-			&i.DekVersion,
-			&i.WrappedDek,
-			&i.CreatedAt,
-		); err != nil {
+		var kek_id string
+		if err := rows.Scan(&kek_id); err != nil {
 			return nil, err
 		}
-		items = append(items, i)
+		items = append(items, kek_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

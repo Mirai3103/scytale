@@ -1,5 +1,5 @@
 {
-  "description": "Permanent Scytale v1 envelope sample vectors. Never regenerate. See envelope_test.go for the exact inputs and derivation.",
+  "description": "Permanent Scytale v1 envelope sample vectors. Never regenerate after merge. See envelope_test.go for the exact inputs and derivation.",
   "vectors": [
     {
       "name": "payload-hello",
@@ -24,7 +24,7 @@
           "text": "smtp-password"
         }
       ],
-      "envelope_hex": "0100000007000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b5320a6c283467fd21c3f9c0f503c1768a06e2c50a3930fba6a884a5a65"
+      "envelope_hex": "0100000007000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b5320a6c283467fd21c3f9c0f5048f483e6c64b206f12c332f0ed082195"
     },
     {
       "name": "payload-empty",
@@ -41,13 +41,13 @@
           "text": "system"
         }
       ],
-      "envelope_hex": "0100000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbb5a52711a1342091b368d1e12eb40ebd6"
+      "envelope_hex": "0100000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbb23bd66c8fac82cad155f4331543101b2"
     },
     {
       "name": "wrap-system-dek",
       "kind": "wrap",
       "key_hex": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
-      "kek_id": "local:c7979a3a4043b617",
+      "kek_id": "local:3be6e0f5f7ca1401",
       "purpose": "system",
       "dek_version": 1,
       "format_version": 1,
@@ -64,7 +64,7 @@
           "uint32": 1
         }
       ],
-      "envelope_hex": "0100000001ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdddddddddddddddddddddddd3dfdd1772a4bf9f59cd605dc0eddc3a4437939ef60c5c4e54c166dbfae6f02b0802068eff6f9ea1745288bb80565defe"
+      "envelope_hex": "0100000001ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdddddddddddddddddddddddd3dfdd1772a4bf9f59cd605dc0eddc3a4437939ef60c5c4e54c166dbfae6f02b0d97bd4dbe9821bd652ab4fadfdb32434"
     }
   ]
 }

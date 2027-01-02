@@ -33,15 +33,22 @@ import (
 //     aad_fields Text("system"), HKDF info "scytale/v1/payload".
 //   - wrap-system-dek: root key_hex
 //     505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f
-//     (kek_id local:c7979a3a4043b617), purpose "system", dek_version 1,
+//     (kek_id local:3be6e0f5f7ca1401), purpose "system", dek_version 1,
 //     salt_hex cc*32, nonce_hex dd*12, plaintext_hex
 //     707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f,
 //     aad_fields Text("system"), Uint32(1), HKDF info "scytale/v1/wrap".
 //
-// Generation used the internal seal operation with a reader that yields
-// salt_bytes || nonce_bytes in that order, then wrote the 49-byte header
-// [01][dek_version BE][salt][nonce] followed by AES-256-GCM ciphertext+tag.
-// Never regenerate these vectors: v1 is a permanent on-disk format.
+// Generation used AES-256-GCM with the recorded fixed salt and nonce, the
+// HKDF-SHA256 subkey and AAD = aad.Encode(37-byte prefix, fields...). The
+// 37-byte prefix is [format_version][dek_version BE][hkdf_salt]; the recorded
+// nonce is appended next, so the envelope is
+// [01][dek_version BE][salt][nonce][ciphertext+16B tag]. Production sealing
+// uses cipher.NewGCMWithRandomNonce with the same 37-byte prefix as dst, which
+// yields prefix || random nonce || ciphertext+tag; its Open extracts and
+// authenticates that nonce. The recorded nonces make these permanent samples
+// deterministic while producing the same ciphertext and tag for that nonce.
+// Never regenerate these vectors after merge: v1 is a permanent on-disk
+// format.
 
 type vectorField struct {
 	Type   string  `json:"type"`
@@ -147,7 +154,7 @@ func (v envelopeVector) decrypt(tb testing.TB, key, envelope []byte, fields []aa
 	if err != nil {
 		tb.Fatalf("NewLocalKeyWrapper: %v", err)
 	}
-	dek, err := wrapper.UnwrapDEK(context.Background(), rootKey.KEKID(), v.Purpose, v.DEKVersion, envelope)
+	dek, err := wrapper.UnwrapDEK(context.Background(), envelope, rootKey.KEKID(), v.DEKVersion, fields...)
 	return dek, v.DEKVersion, err
 }
 
@@ -218,7 +225,7 @@ func TestPermanentV1VectorsRejectEveryTamperedByte(t *testing.T) {
 				tampered := bytes.Clone(envelope)
 				tampered[i] ^= 0x01
 				if _, _, err := vector.decrypt(t, key, tampered, fields); err == nil {
-					t.Fatalf("envelope byte %d (%s) accepts tampering", i, envelopePart(i))
+					t.Fatalf("envelope byte %d (%s) accepts tampering", i, envelopePart(i, len(envelope)))
 				}
 			}
 			truncated := bytes.Clone(envelope)
@@ -240,7 +247,7 @@ func TestPermanentV1VectorsRejectEveryTamperedByte(t *testing.T) {
 	}
 }
 
-func envelopePart(index int) string {
+func envelopePart(index, envelopeLen int) string {
 	switch {
 	case index == 0:
 		return "format_version"
@@ -250,7 +257,7 @@ func envelopePart(index int) string {
 		return "hkdf_salt"
 	case index < 49:
 		return "gcm_nonce"
-	case index < 49+16:
+	case index < envelopeLen-16:
 		return "ciphertext"
 	default:
 		return "tag"
@@ -329,10 +336,12 @@ func TestPermanentV1WrappingVectorRejectsOtherPurposeOrVersion(t *testing.T) {
 			t.Fatalf("NewLocalKeyWrapper: %v", err)
 		}
 		envelope := vector.envelope(t)
-		if _, err := wrapper.UnwrapDEK(context.Background(), rootKey.KEKID(), "project", vector.DEKVersion, envelope); err == nil {
+		otherPurpose := []aad.Field{aad.Text("project"), aad.Uint32(vector.DEKVersion)}
+		if _, err := wrapper.UnwrapDEK(context.Background(), envelope, rootKey.KEKID(), vector.DEKVersion, otherPurpose...); err == nil {
 			t.Fatal("wrapped DEK unwrapped under a different purpose")
 		}
-		if _, err := wrapper.UnwrapDEK(context.Background(), rootKey.KEKID(), vector.Purpose, vector.DEKVersion+1, envelope); err == nil {
+		otherVersion := vector.DEKVersion + 1
+		if _, err := wrapper.UnwrapDEK(context.Background(), envelope, rootKey.KEKID(), otherVersion, wrapFields(vector.Purpose, otherVersion)...); err == nil {
 			t.Fatal("wrapped DEK unwrapped under a different dek_version")
 		}
 	}
@@ -407,12 +416,12 @@ func TestPayloadAndWrappingUseDifferentHKDFInfo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncryptPayload: %v", err)
 	}
-	if _, err := wrapper.UnwrapDEK(context.Background(), rootKey.KEKID(), "system", 1, payloadEnvelope); err == nil {
+	if _, err := wrapper.UnwrapDEK(context.Background(), payloadEnvelope, rootKey.KEKID(), 1, fields...); err == nil {
 		t.Fatal("payload envelope unwrapped as a wrapped DEK")
 	}
 
 	dek := bytes.Repeat([]byte{0x33}, 32)
-	wrapped, err := wrapper.WrapDEK(context.Background(), rootKey.KEKID(), "system", 1, dek)
+	wrapped, err := wrapper.WrapDEK(context.Background(), dek, rootKey.KEKID(), 1, fields...)
 	if err != nil {
 		t.Fatalf("WrapDEK: %v", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/keyring"
+	"github.com/Mirai3103/scytale/internal/keyring/aad"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/testdb"
 	"github.com/Mirai3103/scytale/internal/testleak"
@@ -106,7 +107,7 @@ func TestEnsureSystemDEKCreatesSingletonAndUnwraps(t *testing.T) {
 	if wrappedSize < 65 {
 		t.Errorf("wrapped_dek is %d bytes, want at least 65", wrappedSize)
 	}
-	unwrapped, err := wrapper.UnwrapDEK(ctx, kekID, purpose, uint32(dekVersion), wrapped) //nolint:gosec // stored dek_version was validated to fit uint32
+	unwrapped, err := wrapper.UnwrapDEK(ctx, wrapped, kekID, 1, wrapFields(purpose, 1)...)
 	if err != nil {
 		t.Fatalf("UnwrapDEK stored row: %v", err)
 	}
@@ -241,9 +242,13 @@ func TestEnsureSystemDEKConfirmsEveryKEKIDInUse(t *testing.T) {
 		t.Fatalf("EnsureSystemDEK(current): %v", err)
 	}
 
-	// Add a DEK row wrapped by a Root Key this server does not hold.
+	// Add a synthetic Project DEK row bound under different AAD (purpose and
+	// scope fields) and wrapped by a Root Key this server does not hold.
 	otherDEK := bytes.Repeat([]byte{0x44}, 32)
-	wrapped, err := newWrapper(t, otherKey).WrapDEK(ctx, otherKey.KEKID(), "project", 1, otherDEK)
+	projectFields := []aad.Field{
+		aad.Text("project"), aad.Text("org-1"), aad.Text("project-1"), aad.Uint32(1),
+	}
+	wrapped, err := newWrapper(t, otherKey).WrapDEK(ctx, otherDEK, otherKey.KEKID(), 1, projectFields...)
 	if err != nil {
 		t.Fatalf("WrapDEK(other): %v", err)
 	}
@@ -268,14 +273,19 @@ func TestEnsureSystemDEKConfirmsEveryKEKIDInUse(t *testing.T) {
 		t.Errorf("MissingKeyError.KEKID = %q, want %q", missing.KEKID, otherKey.KEKID())
 	}
 
-	// Holding both keys lets startup succeed and returns the original System DEK.
-	both := keyring.New(pool, newWrapper(t, currentKey, otherKey), keyring.Options{})
+	// Holding both keys lets startup succeed and returns the original System
+	// DEK even though the Project row's AAD is not the System DEK AAD.
+	fake := &fakeWrapper{delegate: newWrapper(t, currentKey, otherKey)}
+	both := keyring.New(pool, fake, keyring.Options{})
 	dek, err := both.EnsureSystemDEK(ctx)
 	if err != nil {
 		t.Fatalf("EnsureSystemDEK with both keys: %v", err)
 	}
 	if dek.KEKID != currentKey.KEKID() {
 		t.Errorf("System DEK KEKID = %q, want %q", dek.KEKID, currentKey.KEKID())
+	}
+	if _, unwraps := fake.counts(); unwraps != 1 {
+		t.Errorf("startup unwraps = %d, want 1 (only the System DEK)", unwraps)
 	}
 }
 
@@ -293,14 +303,18 @@ func (f *fakeWrapper) CurrentKEKID() string {
 	return f.delegate.CurrentKEKID()
 }
 
-func (f *fakeWrapper) WrapDEK(ctx context.Context, kekID, purpose string, dekVersion uint32, dek []byte) ([]byte, error) {
+func (f *fakeWrapper) HasKey(kekID string) bool {
+	return f.delegate.HasKey(kekID)
+}
+
+func (f *fakeWrapper) WrapDEK(ctx context.Context, dek []byte, kekID string, dekVersion uint32, fields ...aad.Field) ([]byte, error) {
 	f.mu.Lock()
 	f.wrapCalls++
 	f.mu.Unlock()
-	return f.delegate.WrapDEK(ctx, kekID, purpose, dekVersion, dek)
+	return f.delegate.WrapDEK(ctx, dek, kekID, dekVersion, fields...)
 }
 
-func (f *fakeWrapper) UnwrapDEK(ctx context.Context, kekID, purpose string, dekVersion uint32, wrapped []byte) ([]byte, error) {
+func (f *fakeWrapper) UnwrapDEK(ctx context.Context, wrapped []byte, kekID string, dekVersion uint32, fields ...aad.Field) ([]byte, error) {
 	f.mu.Lock()
 	f.unwrapCalls++
 	err := f.unwrapErr
@@ -312,7 +326,7 @@ func (f *fakeWrapper) UnwrapDEK(ctx context.Context, kekID, purpose string, dekV
 	if override != nil {
 		return bytes.Clone(override), nil
 	}
-	return f.delegate.UnwrapDEK(ctx, kekID, purpose, dekVersion, wrapped)
+	return f.delegate.UnwrapDEK(ctx, wrapped, kekID, dekVersion, fields...)
 }
 
 func (f *fakeWrapper) counts() (wraps, unwraps int) {
@@ -405,6 +419,28 @@ func TestSystemDEKCacheTTLAndFailedUnwrapsNotCached(t *testing.T) {
 	fake.setUnwrap(nil, nil)
 	if got, err := service.SystemDEK(ctx); err != nil || !bytes.Equal(got.Key(), created.Key()) {
 		t.Fatalf("SystemDEK after bad length = %v, %v; want original key", got, err)
+	}
+}
+
+func TestDeksKEKIDCheckAllowsProviderPrefixes(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+	id, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("uuid.NewV7: %v", err)
+	}
+	wrapped := bytes.Repeat([]byte{0x71}, 65)
+	if _, err := pool.Exec(ctx, `INSERT INTO deks (id, purpose, kek_id, dek_version, wrapped_dek) VALUES ($1, 'project', 'aws:kms-key-1', 1, $2)`, id, wrapped); err != nil {
+		t.Fatalf("insert provider-prefixed kek_id: %v", err)
+	}
+	for _, bad := range []string{"local:", "noseparator", ":missing-provider"} {
+		id, err := uuid.NewV7()
+		if err != nil {
+			t.Fatalf("uuid.NewV7: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO deks (id, purpose, kek_id, dek_version, wrapped_dek) VALUES ($1, 'project', $2, 1, $3)`, id, bad, wrapped); err == nil {
+			t.Errorf("insert with malformed kek_id %q succeeded", bad)
+		}
 	}
 }
 

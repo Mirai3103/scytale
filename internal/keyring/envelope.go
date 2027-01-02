@@ -9,7 +9,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/Mirai3103/scytale/internal/keyring/aad"
 )
@@ -53,52 +52,56 @@ var (
 //
 // Integers are big-endian. The per-encryption AES-256-GCM subkey is derived
 // with HKDF-SHA256 over key and the random salt using the ASCII info
-// "scytale/v1/payload". The 49-byte header is bound into the AAD together with
-// fields, each length-prefixed by the aad package. dekVersion is stored in the
-// header and is also the version the caller must supply when decrypting.
+// "scytale/v1/payload". cipher.NewGCMWithRandomNonce generates a fresh 12-byte
+// nonce and prepends it to the ciphertext+tag. The first 37 bytes of the header
+// (format_version, dek_version and hkdf_salt) are bound into the AAD as field
+// 0, followed by fields, each length-prefixed by the aad package. The nonce is
+// authenticated implicitly by GCM through J0/GHASH and is not repeated in the
+// AAD. dekVersion is stored in the header and is also the version the caller
+// must supply when decrypting.
 func EncryptPayload(key []byte, dekVersion uint32, plaintext []byte, fields ...aad.Field) ([]byte, error) {
-	return seal(key, payloadInfo, dekVersion, plaintext, fields, rand.Reader)
+	return seal(key, payloadInfo, dekVersion, plaintext, fields)
 }
 
 // DecryptPayload authenticates and decrypts a payload envelope. It returns the
 // plaintext and the dek_version from the envelope header. Changing any header
-// byte, ciphertext byte, tag byte, AAD field or field order fails
-// authentication. Unknown format versions are rejected before decryption.
+// byte (including format_version, dek_version, hkdf_salt or the nonce),
+// ciphertext byte, tag byte, AAD field or field order fails authentication.
+// Unknown format versions are rejected before decryption.
 func DecryptPayload(key []byte, envelope []byte, fields ...aad.Field) ([]byte, uint32, error) {
 	return open(key, payloadInfo, envelope, fields)
 }
 
-// seal builds one envelope. random supplies the salt and nonce; production
-// callers use crypto/rand.Reader and tests use a fixed reader only to generate
-// permanent sample vectors.
-func seal(key []byte, info string, dekVersion uint32, plaintext []byte, fields []aad.Field, random io.Reader) ([]byte, error) {
+// seal builds one envelope. The salt comes from crypto/rand; the nonce is
+// generated and prepended by cipher.NewGCMWithRandomNonce. The 37-byte header
+// prefix is used as dst so Seal yields prefix || nonce || ciphertext || tag.
+func seal(key []byte, info string, dekVersion uint32, plaintext []byte, fields []aad.Field) ([]byte, error) {
 	if len(key) != keySize {
 		return nil, ErrInvalidKey
 	}
-	var header [headerSize]byte
-	header[formatVersionOffset] = formatVersion1
-	binary.BigEndian.PutUint32(header[dekVersionOffset:saltOffset], dekVersion)
-	if _, err := io.ReadFull(random, header[saltOffset:nonceOffset]); err != nil {
+	var prefix [nonceOffset]byte
+	prefix[formatVersionOffset] = formatVersion1
+	binary.BigEndian.PutUint32(prefix[dekVersionOffset:saltOffset], dekVersion)
+	if _, err := rand.Read(prefix[saltOffset:nonceOffset]); err != nil {
 		return nil, fmt.Errorf("generate HKDF salt: %w", err)
 	}
-	if _, err := io.ReadFull(random, header[nonceOffset:headerSize]); err != nil {
-		return nil, fmt.Errorf("generate GCM nonce: %w", err)
-	}
-
-	aead, err := newAEAD(key, header[saltOffset:nonceOffset], info)
+	aead, err := newAEAD(key, prefix[saltOffset:nonceOffset], info)
 	if err != nil {
 		return nil, err
 	}
-	additionalData := aad.Encode(header[:], fields...)
-	sealed := aead.Seal(nil, header[nonceOffset:headerSize], plaintext, additionalData)
-	envelope := make([]byte, 0, headerSize+len(sealed))
-	envelope = append(envelope, header[:]...)
-	envelope = append(envelope, sealed...)
+	additionalData := aad.Encode(prefix[:], fields...)
+	envelope := make([]byte, nonceOffset, nonceOffset+nonceSize+len(plaintext)+tagSize)
+	copy(envelope, prefix[:])
+	// cipher.NewGCMWithRandomNonce requires a nil nonce and generates/prepends
+	// its own random 96-bit nonce.
+	envelope = aead.Seal(envelope, nil, plaintext, additionalData) //nolint:gosec // G407 sees a nil nonce; NewGCMWithRandomNonce generates it
 	return envelope, nil
 }
 
 // open authenticates and decrypts one envelope. It never panics on malformed
-// input.
+// input. The 37-byte prefix is authenticated as AAD; GCM extracts the 12-byte
+// nonce from the start of envelope[nonceOffset:] and authenticates it
+// implicitly.
 func open(key []byte, info string, envelope []byte, fields []aad.Field) ([]byte, uint32, error) {
 	if len(key) != keySize {
 		return nil, 0, ErrInvalidKey
@@ -110,13 +113,13 @@ func open(key []byte, info string, envelope []byte, fields []aad.Field) ([]byte,
 		return nil, 0, fmt.Errorf("%w: %d", ErrUnsupportedFormatVersion, version)
 	}
 	dekVersion := binary.BigEndian.Uint32(envelope[dekVersionOffset:saltOffset])
-	header := envelope[:headerSize]
-	aead, err := newAEAD(key, header[saltOffset:nonceOffset], info)
+	prefix := envelope[:nonceOffset]
+	aead, err := newAEAD(key, prefix[saltOffset:nonceOffset], info)
 	if err != nil {
 		return nil, 0, err
 	}
-	additionalData := aad.Encode(header, fields...)
-	plaintext, err := aead.Open(nil, header[nonceOffset:headerSize], envelope[headerSize:], additionalData)
+	additionalData := aad.Encode(prefix, fields...)
+	plaintext, err := aead.Open(nil, nil, envelope[nonceOffset:], additionalData)
 	if err != nil {
 		return nil, 0, ErrDecrypt
 	}
@@ -134,7 +137,7 @@ func newAEAD(key, salt []byte, info string) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create AES cipher: %w", err)
 	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, fmt.Errorf("create AES-GCM: %w", err)
 	}

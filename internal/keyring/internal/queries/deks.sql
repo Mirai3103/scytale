@@ -1,7 +1,7 @@
--- name: ListDEKs :many
-SELECT id, purpose, kek_id, dek_version, wrapped_dek, created_at
+-- name: ListDistinctKEKIDs :many
+SELECT DISTINCT kek_id
 FROM deks
-ORDER BY created_at, id;
+ORDER BY kek_id;
 
 -- name: GetDEKByPurpose :one
 SELECT id, purpose, kek_id, dek_version, wrapped_dek, created_at

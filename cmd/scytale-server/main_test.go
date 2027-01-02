@@ -28,6 +28,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/keyring"
+	"github.com/Mirai3103/scytale/internal/keyring/aad"
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/testdb"
@@ -1888,7 +1889,10 @@ func TestBinarySystemDEKStartupLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLocalKeyWrapper(other): %v", err)
 	}
-	wrappedOther, err := otherWrapper.WrapDEK(ctx, otherRootKey.KEKID(), "project", 1, bytes.Repeat([]byte{0x66}, 32))
+	projectFields := []aad.Field{
+		aad.Text("project"), aad.Text("org-1"), aad.Text("project-1"), aad.Uint32(1),
+	}
+	wrappedOther, err := otherWrapper.WrapDEK(ctx, bytes.Repeat([]byte{0x66}, 32), otherRootKey.KEKID(), 1, projectFields...)
 	if err != nil {
 		t.Fatalf("WrapDEK(other): %v", err)
 	}
@@ -2023,7 +2027,7 @@ func TestBinaryPlantedKeyMaterialNeverAppearsInLogsOrResponses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLocalKeyWrapper: %v", err)
 	}
-	wrapped, err := wrapper.WrapDEK(ctx, rootKey.KEKID(), keyring.SystemPurpose, 1, markers.DEK)
+	wrapped, err := wrapper.WrapDEK(ctx, markers.DEK, rootKey.KEKID(), 1, aad.Text(keyring.SystemPurpose), aad.Uint32(1))
 	if err != nil {
 		t.Fatalf("WrapDEK: %v", err)
 	}

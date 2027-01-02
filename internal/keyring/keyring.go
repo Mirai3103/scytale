@@ -5,11 +5,13 @@
 //
 //	[format_version:1B][dek_version:4B][hkdf_salt:32B][gcm_nonce:12B][ciphertext+16B tag]
 //
-// Integers are big-endian. The 49-byte header is bound into the AAD together
-// with ordered, length-prefixed fields (see internal/keyring/aad). Wrapping
-// uses HKDF info "scytale/v1/wrap" and payload encryption uses
-// "scytale/v1/payload", so a ciphertext from one domain never authenticates in
-// the other.
+// Integers are big-endian. cipher.NewGCMWithRandomNonce generates and
+// prepends the 12-byte nonce; the 37-byte header prefix (format_version,
+// dek_version, hkdf_salt) is bound into the AAD together with ordered,
+// length-prefixed fields (see internal/keyring/aad), and the nonce is
+// authenticated implicitly by GCM. Wrapping uses HKDF info "scytale/v1/wrap"
+// and payload encryption uses "scytale/v1/payload", so a ciphertext from one
+// domain never authenticates in the other.
 package keyring
 
 import (
@@ -22,6 +24,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/keyring/aad"
 	"github.com/Mirai3103/scytale/internal/keyring/internal/db"
 	"github.com/Mirai3103/scytale/internal/redact"
 	"github.com/google/uuid"
@@ -47,17 +50,22 @@ const (
 var ErrSystemDEKMissing = errors.New("system DEK is missing")
 
 // DEK is an unwrapped Data Encryption Key with its stored identity. Its bytes
-// are unexported and every formatting or logging representation is redacted.
+// are held behind a pointer so reflection-based formatting of an unexported
+// struct field prints only an address, and every formatting or logging
+// representation is redacted.
 type DEK struct {
 	ID      string
 	Purpose string
 	Version uint32
 	KEKID   string
-	key     [keySize]byte
+	key     *[keySize]byte
 }
 
 // Key returns a copy of the unwrapped key bytes.
 func (d DEK) Key() []byte {
+	if d.key == nil {
+		return nil
+	}
 	key := make([]byte, keySize)
 	copy(key, d.key[:])
 	return key
@@ -123,39 +131,40 @@ func (s *Service) EnsureSystemDEK(ctx context.Context) (DEK, error) {
 		return DEK{}, fmt.Errorf("lock DEK table: %w", err)
 	}
 	queries := db.New(tx)
-	rows, err := queries.ListDEKs(ctx)
+	kekIDs, err := queries.ListDistinctKEKIDs(ctx)
 	if err != nil {
-		return DEK{}, fmt.Errorf("read DEKs: %w", err)
+		return DEK{}, fmt.Errorf("read DEK kek_ids: %w", err)
+	}
+	// Confirm a key is held for every distinct kek_id in use without
+	// unwrapping non-system rows, whose purpose and scope AAD this startup
+	// path does not know.
+	for _, kekID := range kekIDs {
+		if !s.wrapper.HasKey(kekID) {
+			return DEK{}, &MissingKeyError{KEKID: kekID}
+		}
 	}
 
-	var (
-		systemDEK   DEK
-		foundSystem bool
-	)
-	for _, row := range rows {
-		// Unwrapping every row confirms a Root Key is held for every kek_id
-		// in use and that the row still authenticates.
-		dek, err := s.unwrapRow(ctx, row)
+	var systemDEK DEK
+	row, err := queries.GetDEKByPurpose(ctx, SystemPurpose)
+	switch {
+	case err == nil:
+		systemDEK, err = s.unwrapRow(ctx, row)
 		if err != nil {
 			return DEK{}, err
 		}
-		if row.Purpose == SystemPurpose {
-			systemDEK = dek
-			foundSystem = true
-		}
-	}
-
-	if !foundSystem {
+	case errors.Is(err, pgx.ErrNoRows):
 		systemDEK, err = s.createSystemDEK(ctx, queries)
 		if err != nil {
 			return DEK{}, err
 		}
+	default:
+		return DEK{}, fmt.Errorf("read System DEK: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return DEK{}, fmt.Errorf("commit System DEK transaction: %w", err)
 	}
-	s.cache.put(systemDEK.ID, systemDEK.key)
+	s.cache.put(systemDEK.ID, *systemDEK.key)
 	return systemDEK, nil
 }
 
@@ -169,7 +178,8 @@ func (s *Service) createSystemDEK(ctx context.Context, queries *db.Queries) (DEK
 	defer clear(raw)
 
 	kekID := s.wrapper.CurrentKEKID()
-	wrapped, err := s.wrapper.WrapDEK(ctx, kekID, SystemPurpose, systemDEKVersion, raw)
+	fields := wrapAAD(SystemPurpose, systemDEKVersion)
+	wrapped, err := s.wrapper.WrapDEK(ctx, raw, kekID, systemDEKVersion, fields...)
 	if err != nil {
 		return DEK{}, fmt.Errorf("wrap System DEK: %w", err)
 	}
@@ -187,14 +197,13 @@ func (s *Service) createSystemDEK(ctx context.Context, queries *db.Queries) (DEK
 	if err := queries.InsertDEK(ctx, row); err != nil {
 		return DEK{}, fmt.Errorf("store System DEK: %w", err)
 	}
-	dek := newDEK(db.Dek{
+	return newDEK(db.Dek{
 		ID:         row.ID,
 		Purpose:    row.Purpose,
 		KekID:      row.KekID,
 		DekVersion: row.DekVersion,
 		WrappedDek: row.WrappedDek,
 	}, raw)
-	return dek, nil
 }
 
 // SystemDEK returns the unwrapped System DEK. The stored row is always read
@@ -211,41 +220,62 @@ func (s *Service) SystemDEK(ctx context.Context) (DEK, error) {
 	}
 	id := uuid.UUID(row.ID.Bytes).String()
 	if cached, ok := s.cache.get(id); ok {
-		dek := newDEK(row, cached[:])
-		return dek, nil
+		return newDEK(row, cached[:])
 	}
 	dek, err := s.unwrapRow(ctx, row)
 	if err != nil {
 		return DEK{}, err
 	}
-	s.cache.put(id, dek.key)
+	s.cache.put(id, *dek.key)
 	return dek, nil
 }
 
 // unwrapRow unwraps one stored DEK row through the KeyWrapper. A missing
 // Root Key surfaces as *MissingKeyError naming the kek_id.
 func (s *Service) unwrapRow(ctx context.Context, row db.Dek) (DEK, error) {
-	if row.DekVersion <= 0 || row.DekVersion > math.MaxUint32 {
-		return DEK{}, fmt.Errorf("%w: stored dek_version is out of range", ErrInvalidDEK)
+	version, err := storedDEKVersion(row.DekVersion)
+	if err != nil {
+		return DEK{}, err
 	}
-	version := uint32(row.DekVersion)
-	key, err := s.wrapper.UnwrapDEK(ctx, row.KekID, row.Purpose, version, row.WrappedDek)
+	fields := wrapAAD(row.Purpose, version)
+	key, err := s.wrapper.UnwrapDEK(ctx, row.WrappedDek, row.KekID, version, fields...)
 	if err != nil {
 		return DEK{}, fmt.Errorf("unwrap %s DEK: %w", row.Purpose, err)
 	}
-	if len(key) != keySize {
-		return DEK{}, fmt.Errorf("unwrap %s DEK: %w", row.Purpose, ErrInvalidDEK)
-	}
-	return newDEK(row, key), nil
+	return newDEK(row, key)
 }
 
-func newDEK(row db.Dek, key []byte) DEK {
-	dek := DEK{
+// storedDEKVersion validates a stored dek_version before converting it to
+// uint32. Both the unwrap and cache-hit paths use it.
+func storedDEKVersion(raw int64) (uint32, error) {
+	if raw <= 0 || raw > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: stored dek_version is out of range", ErrInvalidDEK)
+	}
+	return uint32(raw), nil
+}
+
+func newDEK(row db.Dek, key []byte) (DEK, error) {
+	version, err := storedDEKVersion(row.DekVersion)
+	if err != nil {
+		return DEK{}, err
+	}
+	if len(key) != keySize {
+		return DEK{}, fmt.Errorf("%w: got %d bytes", ErrInvalidDEK, len(key))
+	}
+	secret := new([keySize]byte)
+	copy(secret[:], key)
+	return DEK{
 		ID:      uuid.UUID(row.ID.Bytes).String(),
 		Purpose: row.Purpose,
-		Version: uint32(row.DekVersion), //nolint:gosec // callers validate the stored dek_version fits uint32
+		Version: version,
 		KEKID:   row.KekID,
-	}
-	copy(dek.key[:], key)
-	return dek
+		key:     secret,
+	}, nil
+}
+
+// wrapAAD is the runtime wrapping AAD field order for System DEKs:
+// purpose, then dek_version. Project DEKs add org_id and project_id between
+// purpose and dek_version in milestone 2.
+func wrapAAD(purpose string, dekVersion uint32) []aad.Field {
+	return []aad.Field{aad.Text(purpose), aad.Uint32(dekVersion)}
 }
