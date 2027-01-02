@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/Mirai3103/scytale/internal/audit"
+	"github.com/Mirai3103/scytale/internal/authz"
 	"github.com/Mirai3103/scytale/internal/tenancy/internal/db"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -156,6 +157,76 @@ func (s *Service) CreateMembership(ctx context.Context, tx pgx.Tx, in CreateMemb
 		}
 	}
 	return membershipID.String(), nil
+}
+
+// ListOrganizations returns every Organization where the Principal holds an
+// Organization Membership, ordered by slug. The list is complete (not
+// paginated) and empty when the Principal belongs to no Organization. Only a
+// User Principal is supported until Machine Identity authentication arrives in
+// milestone 3; every other Kind fails closed.
+func (s *Service) ListOrganizations(ctx context.Context, principal authz.Principal) ([]Organization, error) {
+	userID, err := organizationReadUserID(principal)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.New(s.pool).ListUserOrganizations(ctx, pgtype.UUID{Bytes: userID, Valid: true})
+	if err != nil {
+		return nil, fmt.Errorf("list organizations for principal: %w", err)
+	}
+	organizations := make([]Organization, 0, len(rows))
+	for _, row := range rows {
+		organizations = append(organizations, organizationFromRow(row.ID, row.Slug, row.Name))
+	}
+	return organizations, nil
+}
+
+// GetOrganization returns one Organization only when the Principal holds an
+// Organization Membership in it. A missing Organization and a foreign one both
+// return ErrOrganizationNotFound. Only a User Principal is supported until
+// Machine Identity authentication arrives in milestone 3; every other Kind
+// fails closed.
+func (s *Service) GetOrganization(ctx context.Context, principal authz.Principal, organizationID string) (Organization, error) {
+	userID, err := organizationReadUserID(principal)
+	if err != nil {
+		return Organization{}, err
+	}
+	orgID, err := uuid.Parse(organizationID)
+	if err != nil || orgID.String() != organizationID {
+		return Organization{}, ErrInvalidOrganizationID
+	}
+	row, err := db.New(s.pool).GetUserOrganization(ctx, db.GetUserOrganizationParams{
+		ID:     pgtype.UUID{Bytes: orgID, Valid: true},
+		UserID: pgtype.UUID{Bytes: userID, Valid: true},
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Organization{}, ErrOrganizationNotFound
+		}
+		return Organization{}, fmt.Errorf("read organization for principal: %w", err)
+	}
+	return organizationFromRow(row.ID, row.Slug, row.Name), nil
+}
+
+// organizationReadUserID authorizes an Organization read for the Principal and
+// returns the User ID the query scopes by. It fails closed for every Principal
+// kind other than a User.
+func organizationReadUserID(principal authz.Principal) (uuid.UUID, error) {
+	if principal.Kind != authz.KindUser {
+		return uuid.Nil, ErrUnsupportedPrincipal
+	}
+	id, err := uuid.Parse(principal.ID)
+	if err != nil {
+		return uuid.Nil, errors.New("user ID must be a UUID")
+	}
+	return id, nil
+}
+
+func organizationFromRow(id pgtype.UUID, slug, name string) Organization {
+	organization := Organization{Slug: slug, Name: name}
+	if id.Valid {
+		organization.ID = uuid.UUID(id.Bytes).String()
+	}
+	return organization
 }
 
 func isUniqueViolation(err error, constraint string) bool {

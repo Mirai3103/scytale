@@ -11,6 +11,31 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const getUserOrganization = `-- name: GetUserOrganization :one
+SELECT o.id, o.slug, o.name
+FROM organizations o
+JOIN organization_memberships m ON m.organization_id = o.id
+WHERE o.id = $1 AND m.user_id = $2
+`
+
+type GetUserOrganizationParams struct {
+	ID     pgtype.UUID
+	UserID pgtype.UUID
+}
+
+type GetUserOrganizationRow struct {
+	ID   pgtype.UUID
+	Slug string
+	Name string
+}
+
+func (q *Queries) GetUserOrganization(ctx context.Context, arg GetUserOrganizationParams) (GetUserOrganizationRow, error) {
+	row := q.db.QueryRow(ctx, getUserOrganization, arg.ID, arg.UserID)
+	var i GetUserOrganizationRow
+	err := row.Scan(&i.ID, &i.Slug, &i.Name)
+	return i, err
+}
+
 const insertOrganization = `-- name: InsertOrganization :exec
 INSERT INTO organizations (id, slug, name)
 VALUES ($1, $2, $3)
@@ -25,4 +50,38 @@ type InsertOrganizationParams struct {
 func (q *Queries) InsertOrganization(ctx context.Context, arg InsertOrganizationParams) error {
 	_, err := q.db.Exec(ctx, insertOrganization, arg.ID, arg.Slug, arg.Name)
 	return err
+}
+
+const listUserOrganizations = `-- name: ListUserOrganizations :many
+SELECT o.id, o.slug, o.name
+FROM organizations o
+JOIN organization_memberships m ON m.organization_id = o.id
+WHERE m.user_id = $1
+ORDER BY o.slug, o.id
+`
+
+type ListUserOrganizationsRow struct {
+	ID   pgtype.UUID
+	Slug string
+	Name string
+}
+
+func (q *Queries) ListUserOrganizations(ctx context.Context, userID pgtype.UUID) ([]ListUserOrganizationsRow, error) {
+	rows, err := q.db.Query(ctx, listUserOrganizations, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUserOrganizationsRow
+	for rows.Next() {
+		var i ListUserOrganizationsRow
+		if err := rows.Scan(&i.ID, &i.Slug, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

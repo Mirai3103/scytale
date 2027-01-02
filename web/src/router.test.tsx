@@ -7,6 +7,7 @@ import { configureApiClient } from "./api/client";
 import { createQueryClient } from "./app";
 import { Toaster } from "./components/toaster";
 import { createAppRouter } from "./router";
+import { DEFAULT_ORGANIZATION_ID } from "./test/fixtures";
 import { server, signedOutResponse } from "./test/server";
 
 configureApiClient();
@@ -48,11 +49,13 @@ describe("app routing", () => {
     });
   });
 
-  it("shows the Instance status on / for a signed-in User", async () => {
-    renderAt("/");
-    expect(await screen.findByRole("heading", { name: "Scytale", level: 1 })).toBeInTheDocument();
-    expect(await screen.findByText("This Instance is not set up yet.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
+  it("opens the Organization's Projects page on / for a signed-in User", async () => {
+    const { router } = renderAt("/");
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/orgs/${DEFAULT_ORGANIZATION_ID}/projects`);
+    });
+    expect(await screen.findByRole("heading", { name: "Projects", level: 1 })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /User menu/i })).toBeInTheDocument();
   });
 
   it("shows the shared not-found message for unknown URLs when signed in", async () => {
@@ -88,13 +91,17 @@ describe("app routing", () => {
   it("redirects a signed-in User on /login to / when the return path is missing or external", async () => {
     const missing = renderAt("/login");
     await waitFor(() => {
-      expect(missing.router.state.location.pathname).toBe("/");
+      expect(missing.router.state.location.pathname).toBe(
+        `/orgs/${DEFAULT_ORGANIZATION_ID}/projects`,
+      );
     });
     missing.unmount();
 
     const external = renderAt("/login?redirect=https%3A%2F%2Fevil.example%2Fsteal");
     await waitFor(() => {
-      expect(external.router.state.location.pathname).toBe("/");
+      expect(external.router.state.location.pathname).toBe(
+        `/orgs/${DEFAULT_ORGANIZATION_ID}/projects`,
+      );
     });
   });
 });

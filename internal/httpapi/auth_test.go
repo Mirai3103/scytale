@@ -42,14 +42,16 @@ func (c *authClock) Now() time.Time {
 }
 
 type authFixture struct {
-	api        *httpapi.API
-	pool       *pgxpool.Pool
-	clock      *authClock
-	markers    testleak.Markers
-	password   string
-	userID     string
-	cookieName string
-	logs       *bytes.Buffer
+	api            *httpapi.API
+	pool           *pgxpool.Pool
+	clock          *authClock
+	markers        testleak.Markers
+	password       string
+	userID         string
+	organizationID string
+	tenancy        *tenancy.Service
+	cookieName     string
+	logs           *bytes.Buffer
 }
 
 func newAuthFixture(t *testing.T) *authFixture {
@@ -70,9 +72,10 @@ func newAuthFixtureWith(t *testing.T, cookieInsecure bool, publicURLRaw string, 
 	if err := auditService.EnsurePartitions(ctx); err != nil {
 		t.Fatalf("EnsurePartitions() error = %v", err)
 	}
+	tenancyService := tenancy.New(pool, tenancy.Options{Audit: auditService})
 	service := identity.New(pool, identity.Options{
 		Audit:             auditService,
-		Tenancy:           tenancy.New(pool, tenancy.Options{Audit: auditService}),
+		Tenancy:           tenancyService,
 		Now:               clock.Now,
 		WebSessionIdleTTL: testSessionIdleTTL,
 		WebSessionMaxTTL:  testSessionMaxTTL,
@@ -98,6 +101,7 @@ func newAuthFixtureWith(t *testing.T, cookieInsecure bool, publicURLRaw string, 
 		Logger:                 logger,
 		Instance:               service,
 		Sessions:               service,
+		Organizations:          tenancyService,
 		CookieInsecure:         cookieInsecure,
 		PublicURL:              publicURL,
 		TrustedOrigins:         trustedOrigins,
@@ -108,14 +112,16 @@ func newAuthFixtureWith(t *testing.T, cookieInsecure bool, publicURLRaw string, 
 		cookieName = "scytale_session"
 	}
 	return &authFixture{
-		api:        api,
-		pool:       pool,
-		clock:      clock,
-		markers:    markers,
-		password:   markers.Password,
-		userID:     bootstrapped.UserID,
-		cookieName: cookieName,
-		logs:       &logs,
+		api:            api,
+		pool:           pool,
+		clock:          clock,
+		markers:        markers,
+		password:       markers.Password,
+		userID:         bootstrapped.UserID,
+		organizationID: bootstrapped.OrganizationID,
+		tenancy:        tenancyService,
+		cookieName:     cookieName,
+		logs:           &logs,
 	}
 }
 
@@ -481,6 +487,18 @@ func TestCrossOriginProtectionCoversUnsafeMethodsIncludingLogin(t *testing.T) {
 	})
 }
 
+// concreteTestPath replaces every path template parameter with a valid UUID so
+// the operation reaches authentication instead of being skipped.
+func concreteTestPath(pattern string) string {
+	segments := strings.Split(pattern, "/")
+	for i, segment := range segments {
+		if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
+			segments[i] = "0192f3a4-5b6c-7d8e-9f00-112233445566"
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
 func TestProtectedOperationsRejectCallersWithoutCredentials(t *testing.T) {
 	f := newAuthFixture(t)
 	protected := 0
@@ -489,11 +507,7 @@ func TestProtectedOperationsRejectCallersWithoutCredentials(t *testing.T) {
 			continue
 		}
 		protected++
-		path := info.Path
-		if strings.Contains(path, "{") {
-			t.Errorf("%s %s needs path parameters in this test", info.Method, path)
-			continue
-		}
+		path := concreteTestPath(info.Path)
 		req := httptest.NewRequest(info.Method, path, nil)
 		rec := httptest.NewRecorder()
 		f.api.ServeHTTP(rec, req)

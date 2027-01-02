@@ -22,7 +22,7 @@ config_rules="$(
     }
   ' .golangci.yml | sort
 )"
-expected_rules="$(printf '%s\n' config-leaf postgres-is-infrastructure identity-is-domain tenancy-is-domain keyring-is-domain audit-is-domain maintenance-is-infrastructure | sort)"
+expected_rules="$(printf '%s\n' config-leaf postgres-is-infrastructure identity-is-domain tenancy-is-domain authz-is-domain keyring-is-domain audit-is-domain maintenance-is-infrastructure | sort)"
 if [ "$config_rules" != "$expected_rules" ]; then
   echo "depguard rules in .golangci.yml do not match the sampled rules:" >&2
   echo "configured: $config_rules" >&2
@@ -45,6 +45,7 @@ golangci-lint run \
   ./internal/postgres/linttest/... \
   ./internal/identity/linttest/... \
   ./internal/tenancy/linttest/... \
+  ./internal/authz/linttest/... \
   ./internal/keyring/linttest/... \
   ./internal/audit/linttest/... \
   ./internal/maintenance/linttest/... \
@@ -75,6 +76,7 @@ check_sample config_import_direction.go depguard config-leaf
 check_sample postgres_import_direction.go depguard postgres-is-infrastructure
 check_sample identity_import_direction.go depguard identity-is-domain
 check_sample tenancy_import_direction.go depguard tenancy-is-domain
+check_sample authz_import_direction.go depguard authz-is-domain
 check_sample keyring_import_direction.go depguard keyring-is-domain
 check_sample audit_import_direction.go depguard audit-is-domain
 check_sample maintenance_import_direction.go depguard maintenance-is-infrastructure

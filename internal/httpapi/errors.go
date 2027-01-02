@@ -6,11 +6,12 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/Mirai3103/scytale/internal/identity"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/danielgtaylor/huma/v2"
 )
 
@@ -82,6 +83,15 @@ func (p *Problem) ContentType(contentType string) string {
 // fallback answers requests that no operation handles with an RFC 9457 error.
 func (a *API) fallback(w http.ResponseWriter, r *http.Request) {
 	requestID := requestIDFromContext(r.Context())
+	if !isCanonicalPath(r.URL.Path) {
+		// ServeMux would redirect non-canonical paths, echoing the request
+		// query in an HTML redirect. Answer with a value-free 404 problem
+		// instead, never a method lookup and never the UI.
+		problem := problemFor(http.StatusNotFound, CodeNotFound, "The resource was not found.")
+		problem.RequestID = requestID
+		writeProblem(w, problem)
+		return
+	}
 	if allowed := a.allowedMethods(r.URL.Path); len(allowed) > 0 {
 		w.Header().Set("Allow", strings.Join(allowed, ", "))
 		problem := problemFor(http.StatusMethodNotAllowed, CodeMethodNotAllowed, "The method is not allowed for this resource.")
@@ -100,17 +110,21 @@ func (a *API) fallback(w http.ResponseWriter, r *http.Request) {
 	writeProblem(w, problem)
 }
 
-// allowedMethods returns the methods declared for any route matching path,
-// including templated paths such as /api/v1/organizations/{organization_id}.
+// allowedMethods returns the distinct methods declared for any route matching
+// path, including templated paths such as /api/v1/organizations/{organization_id},
+// sorted for the Allow header. Non-canonical paths have no allowed methods.
 func (a *API) allowedMethods(path string) []string {
+	if !isCanonicalPath(path) {
+		return nil
+	}
 	var methods []string
 	for _, info := range a.operations {
 		if pathMatches(info.Path, path) {
 			methods = append(methods, info.Method)
 		}
 	}
-	sort.Strings(methods)
-	return methods
+	slices.Sort(methods)
+	return slices.Compact(methods)
 }
 
 func writeProblem(w http.ResponseWriter, problem *Problem) {
@@ -395,6 +409,24 @@ var domainErrorMappings = []domainErrorMapping{
 		status: http.StatusUnauthorized,
 		code:   CodeUnauthenticated,
 		detail: "Authentication is required.",
+	},
+	{
+		target: tenancy.ErrOrganizationNotFound,
+		status: http.StatusNotFound,
+		code:   CodeNotFound,
+		detail: "The Organization was not found.",
+	},
+	{
+		target: tenancy.ErrInvalidOrganizationID,
+		status: http.StatusBadRequest,
+		code:   CodeBadRequest,
+		detail: "The Organization ID is malformed.",
+	},
+	{
+		target: tenancy.ErrUnsupportedPrincipal,
+		status: http.StatusForbidden,
+		code:   CodeForbidden,
+		detail: "The request is not allowed.",
 	},
 }
 

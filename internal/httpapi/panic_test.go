@@ -21,10 +21,8 @@ func TestHandlerPanicReturnsGenericProblemAndLogsWithoutPanicValue(t *testing.T)
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
 	var logs bytes.Buffer
-	api := httpapi.New(httpapi.Options{
-		Sessions: staticSessions{},
-		Logger:   logging.New(&logs, slog.LevelInfo),
-		Instance: staticInstanceState{},
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logging.New(&logs, slog.LevelInfo)
 	})
 	httpapi.Register[struct{}, probeOutput](api, httpapi.AuthPublic, huma.Operation{
 		OperationID: "panicProbe",

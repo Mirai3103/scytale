@@ -40,6 +40,23 @@ components:
         - email
         - password
       type: object
+    OrganizationBody:
+      additionalProperties: false
+      properties:
+        id:
+          description: Organization ID.
+          type: string
+        name:
+          description: Organization name.
+          type: string
+        slug:
+          description: Organization slug.
+          type: string
+      required:
+        - id
+        - slug
+        - name
+      type: object
     Problem:
       additionalProperties: false
       properties:
@@ -185,6 +202,63 @@ paths:
       tags:
         - instance
       x-scytale-auth: public
+  /api/v1/organizations:
+    get:
+      description: Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
+      operationId: listOrganizations
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: "#/components/schemas/OrganizationBody"
+                type: array
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      security:
+        - sessionCookie: []
+        - bearerToken: []
+      summary: List the Organizations where the Principal holds an Organization Membership
+      tags:
+        - organizations
+      x-scytale-auth: principal
+  /api/v1/organizations/{organization_id}:
+    get:
+      operationId: getOrganization
+      parameters:
+        - description: Organization ID.
+          in: path
+          name: organization_id
+          required: true
+          schema:
+            description: Organization ID.
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationBody"
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      security:
+        - sessionCookie: []
+        - bearerToken: []
+      summary: Read one Organization where the Principal holds an Organization Membership
+      tags:
+        - organizations
+      x-scytale-auth: principal
   /api/v1/users/me:
     get:
       operationId: getCurrentUser

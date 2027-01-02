@@ -39,7 +39,11 @@ export function ThemeToggle() {
         size="sm"
       >
         {OPTIONS.map((option) => (
-          <ToggleGroupItem key={option.value} value={option.value} className="text-foreground">
+          <ToggleGroupItem
+            key={option.value}
+            value={option.value}
+            className="min-h-11 text-foreground md:min-h-7"
+          >
             {option.label}
           </ToggleGroupItem>
         ))}

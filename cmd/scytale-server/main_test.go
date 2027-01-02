@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/authz"
 	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/identity"
@@ -32,6 +33,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/keyring/aad"
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/Mirai3103/scytale/internal/testaudit"
 	"github.com/Mirai3103/scytale/internal/testdb"
 	"github.com/Mirai3103/scytale/internal/testleak"
@@ -89,6 +91,16 @@ func (stubSessions) Logout(context.Context, identity.LogoutInput) error {
 
 func (stubSessions) Authenticate(context.Context, string) (identity.Session, error) {
 	return identity.Session{}, identity.ErrSessionInvalid
+}
+
+type stubOrganizations struct{}
+
+func (stubOrganizations) ListOrganizations(context.Context, authz.Principal) ([]tenancy.Organization, error) {
+	return []tenancy.Organization{}, nil
+}
+
+func (stubOrganizations) GetOrganization(context.Context, authz.Principal, string) (tenancy.Organization, error) {
+	return tenancy.Organization{}, tenancy.ErrOrganizationNotFound
 }
 
 func waitForLog(t *testing.T, buf *lockedBuffer, msg string) map[string]any {
@@ -331,7 +343,13 @@ func TestShutdownDrainsNewRequestsThenFinishesInflight(t *testing.T) {
 		<-releaseSlow
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	mux.Handle("/", httpapi.New(httpapi.Options{Logger: logger, Health: health, Instance: staticInstanceState(false), Sessions: stubSessions{}}))
+	mux.Handle("/", httpapi.New(httpapi.Options{
+		Logger:        logger,
+		Health:        health,
+		Instance:      staticInstanceState(false),
+		Sessions:      stubSessions{},
+		Organizations: stubOrganizations{},
+	}))
 
 	listener := newLocalListener(t)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}

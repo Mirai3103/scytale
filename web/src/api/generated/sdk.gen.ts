@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetCurrentUserData, GetCurrentUserErrors, GetCurrentUserResponses, GetInstanceStatusData, GetInstanceStatusErrors, GetInstanceStatusResponses, GetLivezData, GetLivezErrors, GetLivezResponses, GetReadyzData, GetReadyzErrors, GetReadyzResponses, LoginData, LoginErrors, LoginResponses, LogoutData, LogoutErrors, LogoutResponses } from './types.gen';
+import type { GetCurrentUserData, GetCurrentUserErrors, GetCurrentUserResponses, GetInstanceStatusData, GetInstanceStatusErrors, GetInstanceStatusResponses, GetLivezData, GetLivezErrors, GetLivezResponses, GetOrganizationData, GetOrganizationErrors, GetOrganizationResponses, GetReadyzData, GetReadyzErrors, GetReadyzResponses, ListOrganizationsData, ListOrganizationsErrors, ListOrganizationsResponses, LoginData, LoginErrors, LoginResponses, LogoutData, LogoutErrors, LogoutResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -47,6 +47,34 @@ export const logout = <ThrowOnError extends boolean = false>(options?: Options<L
  * Read whether the Instance is initialized and whether browser setup requires a bootstrap token
  */
 export const getInstanceStatus = <ThrowOnError extends boolean = false>(options?: Options<GetInstanceStatusData, ThrowOnError>): RequestResult<GetInstanceStatusResponses, GetInstanceStatusErrors, ThrowOnError> => (options?.client ?? client).get<GetInstanceStatusResponses, GetInstanceStatusErrors, ThrowOnError>({ url: '/api/v1/instance/status', ...options });
+
+/**
+ * List the Organizations where the Principal holds an Organization Membership
+ *
+ * Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
+ */
+export const listOrganizations = <ThrowOnError extends boolean = false>(options?: Options<ListOrganizationsData, ThrowOnError>): RequestResult<ListOrganizationsResponses, ListOrganizationsErrors, ThrowOnError> => (options?.client ?? client).get<ListOrganizationsResponses, ListOrganizationsErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: '__Host-scytale_session',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/organizations',
+    ...options
+});
+
+/**
+ * Read one Organization where the Principal holds an Organization Membership
+ */
+export const getOrganization = <ThrowOnError extends boolean = false>(options: Options<GetOrganizationData, ThrowOnError>): RequestResult<GetOrganizationResponses, GetOrganizationErrors, ThrowOnError> => (options.client ?? client).get<GetOrganizationResponses, GetOrganizationErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: '__Host-scytale_session',
+            type: 'apiKey'
+        }, { scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/organizations/{organization_id}',
+    ...options
+});
 
 /**
  * Read the signed-in User's own ID, name, email and Instance Admin flag

@@ -535,9 +535,10 @@ func serve(
 		defer cancel()
 		auditService.Shutdown(flushCtx)
 	}()
+	tenancyService := tenancy.New(pool, tenancy.Options{Audit: auditService})
 	identityService := identity.New(pool, identity.Options{
 		Audit:             auditService,
-		Tenancy:           tenancy.New(pool, tenancy.Options{Audit: auditService}),
+		Tenancy:           tenancyService,
 		WebSessionIdleTTL: cfg.WebSessionIdleTTL,
 		WebSessionMaxTTL:  cfg.WebSessionMaxTTL,
 	})
@@ -583,6 +584,7 @@ func serve(
 		Health:                 health,
 		Instance:               identityService,
 		Sessions:               identityService,
+		Organizations:          tenancyService,
 		CookieInsecure:         !cfg.CookieSecure,
 		PublicURL:              cfg.PublicURL,
 		TrustedOrigins:         cfg.TrustedOrigins,

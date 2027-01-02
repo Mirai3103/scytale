@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/Mirai3103/scytale/internal/authz"
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/identity"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 )
 
 type uninitializedInstance struct{}
@@ -35,11 +37,27 @@ func (noSessions) Authenticate(context.Context, string) (identity.Session, error
 	return identity.Session{}, identity.ErrSessionInvalid
 }
 
+// noOrganizations only satisfies the API constructor while the OpenAPI
+// document is generated; no request is served here.
+type noOrganizations struct{}
+
+func (noOrganizations) ListOrganizations(context.Context, authz.Principal) ([]tenancy.Organization, error) {
+	return nil, nil
+}
+
+func (noOrganizations) GetOrganization(context.Context, authz.Principal, string) (tenancy.Organization, error) {
+	return tenancy.Organization{}, tenancy.ErrOrganizationNotFound
+}
+
 func main() {
 	outputPath := flag.String("out", "", "write the document to this file instead of standard output")
 	flag.Parse()
 
-	api := httpapi.New(httpapi.Options{Instance: uninitializedInstance{}, Sessions: noSessions{}})
+	api := httpapi.New(httpapi.Options{
+		Instance:      uninitializedInstance{},
+		Sessions:      noSessions{},
+		Organizations: noOrganizations{},
+	})
 	if err := api.ValidateAuthModes(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

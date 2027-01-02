@@ -8,21 +8,26 @@ import {
   type RouterHistory,
 } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
+import { NotFoundPage } from "@/components/not-found-page";
 import { PageLoading } from "@/components/page-loading";
 import { useCurrentUser } from "@/features/auth/api";
 import { AuthSync } from "@/features/auth/auth-sync";
-import { AuthenticatedLayout } from "@/features/auth/authenticated-layout";
 import { safeReturnPath } from "@/features/auth/return-path";
-import { NotFoundPage } from "@/routes/not-found-page";
+import { AppShell } from "@/routes/app-shell";
 import { RouteErrorBoundary } from "@/routes/route-error-boundary";
 
 // React.lazy is used instead of TanStack's lazyRouteComponent: the latter calls
 // window.location.reload() by itself on the first module-not-found error. A
 // failed chunk must reach the route error boundary, which offers Reload and
 // reloads only when the User clicks it.
-const InstanceStatusPage = lazy(async () => {
-  const page = await import("./features/instance/instance-status-page");
-  return { default: page.InstanceStatusPage };
+const LandingPage = lazy(async () => {
+  const page = await import("./features/organizations/landing-page");
+  return { default: page.LandingPage };
+});
+
+const ProjectsPage = lazy(async () => {
+  const page = await import("./features/organizations/projects-page");
+  return { default: page.ProjectsPage };
 });
 
 const LoginPage = lazy(async () => {
@@ -40,10 +45,19 @@ function RootLayout() {
   );
 }
 
-function InstanceStatusRoute() {
+function LandingRoute() {
   return (
     <Suspense fallback={<PageLoading />}>
-      <InstanceStatusPage />
+      <LandingPage />
+    </Suspense>
+  );
+}
+
+function ProjectsRoute() {
+  const { orgId } = projectsRoute.useParams();
+  return (
+    <Suspense fallback={<PageLoading />}>
+      <ProjectsPage organizationId={orgId} />
     </Suspense>
   );
 }
@@ -85,13 +99,20 @@ const loginRoute = createRoute({
 const authenticatedRoute = createRoute({
   getParentRoute: () => rootRoute,
   id: "authenticated",
-  component: AuthenticatedLayout,
+  component: AppShell,
 });
 
 const indexRoute = createRoute({
   getParentRoute: () => authenticatedRoute,
   path: "/",
-  component: InstanceStatusRoute,
+  component: LandingRoute,
+  errorComponent: RouteErrorBoundary,
+});
+
+const projectsRoute = createRoute({
+  getParentRoute: () => authenticatedRoute,
+  path: "/orgs/$orgId/projects",
+  component: ProjectsRoute,
   errorComponent: RouteErrorBoundary,
 });
 
@@ -104,13 +125,14 @@ const notFoundRoute = createRoute({
 
 const routeTree = rootRoute.addChildren([
   loginRoute,
-  authenticatedRoute.addChildren([indexRoute, notFoundRoute]),
+  authenticatedRoute.addChildren([indexRoute, projectsRoute, notFoundRoute]),
 ]);
 
 export function createAppRouter(history?: RouterHistory) {
   return createRouter({
     routeTree,
     defaultErrorComponent: RouteErrorBoundary,
+    defaultPreloadStaleTime: 0,
     ...(history ? { history } : {}),
   });
 }

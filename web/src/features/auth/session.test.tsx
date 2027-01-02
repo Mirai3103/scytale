@@ -11,7 +11,7 @@ import { Toaster } from "@/components/toaster";
 import { resetSessionSync } from "@/lib/session-sync";
 import { createAppRouter } from "@/router";
 import { storedValueCount } from "@/test/browser-storage";
-import { problem } from "@/test/fixtures";
+import { DEFAULT_ORGANIZATION_ID, problem } from "@/test/fixtures";
 import { server, signedOutResponse } from "@/test/server";
 
 configureApiClient();
@@ -71,6 +71,8 @@ afterEach(() => {
   FakeBroadcastChannel.all.clear();
 });
 
+const orgProjectsPath = `/orgs/${DEFAULT_ORGANIZATION_ID}/projects`;
+
 function renderAt(path: string) {
   const history = createMemoryHistory({ initialEntries: [path] });
   const router = createAppRouter(history);
@@ -87,7 +89,7 @@ function renderAt(path: string) {
 describe("signed-in session handling", () => {
   it("clears all cached data and goes to /login on a 401 from a signed-in page", async () => {
     const { router, queryClient } = renderAt("/");
-    expect(await screen.findByRole("heading", { name: "Scytale", level: 1 })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Projects", level: 1 })).toBeInTheDocument();
     queryClient.setQueryData(["cached-data"], "should be cleared");
 
     server.use(
@@ -112,7 +114,7 @@ describe("signed-in session handling", () => {
 
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/login");
-      expect(router.state.location.search).toEqual({ redirect: "/" });
+      expect(router.state.location.search).toEqual({ redirect: orgProjectsPath });
     });
     expect(queryClient.getQueryData(["cached-data"])).toBeUndefined();
     expect(await screen.findByRole("heading", { name: "Sign in", level: 1 })).toBeInTheDocument();
@@ -120,7 +122,7 @@ describe("signed-in session handling", () => {
 
   it("signs this tab out when another tab broadcasts a logout", async () => {
     const { router, queryClient } = renderAt("/");
-    expect(await screen.findByRole("heading", { name: "Scytale", level: 1 })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Projects", level: 1 })).toBeInTheDocument();
     queryClient.setQueryData(["cached-data"], "should be cleared");
 
     server.use(http.get("/api/v1/users/me", () => signedOutResponse()));
@@ -129,7 +131,7 @@ describe("signed-in session handling", () => {
 
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/login");
-      expect(router.state.location.search).toEqual({ redirect: "/" });
+      expect(router.state.location.search).toEqual({ redirect: orgProjectsPath });
     });
     expect(queryClient.getQueryData(["cached-data"])).toBeUndefined();
   });
@@ -137,7 +139,7 @@ describe("signed-in session handling", () => {
   it("signs out, clears the cache, broadcasts to other tabs and goes to /login", async () => {
     const user = userEvent.setup();
     const { router, queryClient } = renderAt("/");
-    expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Projects", level: 1 })).toBeInTheDocument();
     queryClient.setQueryData(["cached-data"], "should be cleared");
 
     server.use(http.get("/api/v1/users/me", () => signedOutResponse()));
@@ -147,6 +149,7 @@ describe("signed-in session handling", () => {
       received.push((event as MessageEvent).data);
     });
 
+    await user.click(screen.getByRole("button", { name: /User menu/i }));
     await user.click(screen.getByRole("button", { name: "Sign out" }));
 
     await waitFor(() => {
@@ -157,13 +160,14 @@ describe("signed-in session handling", () => {
     await waitFor(() => {
       expect(received).toEqual([{ type: "logout" }]);
     });
-    expect(storedValueCount()).toBe(0);
+    // Only the last-used Organization ID may remain in browser storage.
+    expect(storedValueCount()).toBe(1);
   });
 
   it("broadcasts logout and clears the cache when sign-out gets 401 for an expired session", async () => {
     const user = userEvent.setup();
     const { router, queryClient } = renderAt("/");
-    expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Projects", level: 1 })).toBeInTheDocument();
     queryClient.setQueryData(["cached-data"], "should be cleared");
 
     server.use(
@@ -186,6 +190,7 @@ describe("signed-in session handling", () => {
       received.push((event as MessageEvent).data);
     });
 
+    await user.click(screen.getByRole("button", { name: /User menu/i }));
     await user.click(screen.getByRole("button", { name: "Sign out" }));
 
     await waitFor(() => {

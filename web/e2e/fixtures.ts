@@ -29,6 +29,12 @@ function resolveBinary(): string | undefined {
   return fs.existsSync(executable) ? executable : undefined;
 }
 
+export type TestOrganization = {
+  id: string;
+  slug: string;
+  name: string;
+};
+
 export type ScytaleServer = {
   baseURL: string;
   /** All server log lines emitted so far, in order. */
@@ -37,6 +43,19 @@ export type ScytaleServer = {
   auditRows: () => Promise<string[]>;
   /** Run scytale-server bootstrap against this test's database. */
   bootstrap: (input: BootstrapInput) => Promise<void>;
+  /**
+   * Test setup only: create an Organization through SQL, since no product
+   * surface can create Organizations yet. When userEmail is given, also add
+   * that User as Organization admin; without it the Organization has no
+   * Membership and stays foreign to every signed-in User.
+   */
+  createOrganization: (input: {
+    userEmail?: string;
+    name: string;
+    slug: string;
+  }) => Promise<TestOrganization>;
+  /** Test setup only: remove every Organization Membership of a User. */
+  removeMemberships: (email: string) => Promise<void>;
   stop: () => Promise<void>;
 };
 
@@ -96,7 +115,7 @@ async function runBootstrap(
   }
 }
 
-/** Sign in through the login form and wait for the signed-in layout. */
+/** Sign in through the login form and wait for the signed-in shell. */
 export async function signIn(
   page: Page,
   baseURL: string,
@@ -107,7 +126,25 @@ export async function signIn(
   await page.getByLabel("Email").fill(credentials?.email ?? user.email);
   await page.getByLabel("Password").fill(credentials?.password ?? user.password);
   await page.getByRole("button", { name: "Sign in" }).click();
+  // On phones the sidebar lives behind the navigation trigger until opened.
+  await expect(
+    page
+      .getByRole("button", { name: /User menu/i })
+      .or(page.getByRole("button", { name: "Open navigation" })),
+  ).toBeVisible();
+}
+
+/** Open the User menu and wait for its contents. */
+export async function openUserMenu(page: Page): Promise<void> {
+  await page.getByRole("button", { name: /User menu/i }).click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+}
+
+/** Sign out through the User menu and wait for the login page. */
+export async function signOut(page: Page): Promise<void> {
+  await openUserMenu(page);
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
 }
 
 type LogEntry = { msg?: string; address?: string };
@@ -247,6 +284,74 @@ async function startServer(databaseURL: string): Promise<ScytaleServer> {
       }
     },
     bootstrap: (input) => runBootstrap(binary, databaseURL, input),
+    createOrganization: async (input) => {
+      const client = new Client({ connectionString: databaseURL });
+      await client.connect();
+      try {
+        await client.query("BEGIN");
+        const organizationId = crypto.randomUUID();
+        await client.query("INSERT INTO organizations (id, slug, name) VALUES ($1, $2, $3)", [
+          organizationId,
+          input.slug,
+          input.name,
+        ]);
+        for (const [slug, name] of [
+          ["admin", "Admin"],
+          ["member", "Member"],
+          ["no-access", "No access"],
+        ] as const) {
+          await client.query(
+            "INSERT INTO organization_roles (id, organization_id, slug, name, built_in) VALUES ($1, $2, $3, $4, true)",
+            [crypto.randomUUID(), organizationId, slug, name],
+          );
+        }
+        if (input.userEmail !== undefined) {
+          const user = await client.query("SELECT id FROM users WHERE email = $1", [
+            input.userEmail.trim().toLowerCase(),
+          ]);
+          const userId = user.rows[0]?.id;
+          if (typeof userId !== "string") {
+            throw new Error(`no User with email ${input.userEmail}`);
+          }
+          const membershipId = crypto.randomUUID();
+          await client.query(
+            "INSERT INTO organization_memberships (id, organization_id, user_id) VALUES ($1, $2, $3)",
+            [membershipId, organizationId, userId],
+          );
+          const role = await client.query(
+            "SELECT id FROM organization_roles WHERE organization_id = $1 AND slug = 'admin'",
+            [organizationId],
+          );
+          const roleId = role.rows[0]?.id;
+          if (typeof roleId !== "string") {
+            throw new Error("built-in admin Role was not created");
+          }
+          await client.query(
+            "INSERT INTO organization_membership_roles (organization_id, membership_id, role_id) VALUES ($1, $2, $3)",
+            [organizationId, membershipId, roleId],
+          );
+        }
+        await client.query("COMMIT");
+        return { id: organizationId, slug: input.slug, name: input.name };
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        throw error;
+      } finally {
+        await client.end();
+      }
+    },
+    removeMemberships: async (email) => {
+      const client = new Client({ connectionString: databaseURL });
+      await client.connect();
+      try {
+        await client.query(
+          "DELETE FROM organization_memberships WHERE user_id = (SELECT id FROM users WHERE email = $1)",
+          [email.trim().toLowerCase()],
+        );
+      } finally {
+        await client.end();
+      }
+    },
     stop: async () => {
       if (child.exitCode !== null) {
         return;

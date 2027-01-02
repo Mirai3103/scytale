@@ -37,6 +37,21 @@ export type LoginBody = {
     password: string;
 };
 
+export type OrganizationBody = {
+    /**
+     * Organization ID.
+     */
+    id: string;
+    /**
+     * Organization name.
+     */
+    name: string;
+    /**
+     * Organization slug.
+     */
+    slug: string;
+};
+
 export type Problem = {
     /**
      * Stable machine-readable error code.
@@ -161,6 +176,61 @@ export type GetInstanceStatusResponses = {
 };
 
 export type GetInstanceStatusResponse = GetInstanceStatusResponses[keyof GetInstanceStatusResponses];
+
+export type ListOrganizationsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/organizations';
+};
+
+export type ListOrganizationsErrors = {
+    /**
+     * Error
+     */
+    default: Problem;
+};
+
+export type ListOrganizationsError = ListOrganizationsErrors[keyof ListOrganizationsErrors];
+
+export type ListOrganizationsResponses = {
+    /**
+     * OK
+     */
+    200: Array<OrganizationBody>;
+};
+
+export type ListOrganizationsResponse = ListOrganizationsResponses[keyof ListOrganizationsResponses];
+
+export type GetOrganizationData = {
+    body?: never;
+    path: {
+        /**
+         * Organization ID.
+         */
+        organization_id: string;
+    };
+    query?: never;
+    url: '/api/v1/organizations/{organization_id}';
+};
+
+export type GetOrganizationErrors = {
+    /**
+     * Error
+     */
+    default: Problem;
+};
+
+export type GetOrganizationError = GetOrganizationErrors[keyof GetOrganizationErrors];
+
+export type GetOrganizationResponses = {
+    /**
+     * OK
+     */
+    200: OrganizationBody;
+};
+
+export type GetOrganizationResponse = GetOrganizationResponses[keyof GetOrganizationResponses];
 
 export type GetCurrentUserData = {
     body?: never;

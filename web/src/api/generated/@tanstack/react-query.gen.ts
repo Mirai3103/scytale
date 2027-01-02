@@ -3,8 +3,8 @@
 import { queryOptions, type UseMutationOptions } from '@tanstack/react-query';
 
 import { client } from '../client.gen';
-import { getCurrentUser, getInstanceStatus, getLivez, getReadyz, login, logout, type Options } from '../sdk.gen';
-import type { GetCurrentUserData, GetCurrentUserError, GetCurrentUserResponse, GetInstanceStatusData, GetInstanceStatusError, GetInstanceStatusResponse, GetLivezData, GetLivezError, GetReadyzData, GetReadyzError, LoginData, LoginError, LoginResponse, LogoutData, LogoutError, LogoutResponse } from '../types.gen';
+import { getCurrentUser, getInstanceStatus, getLivez, getOrganization, getReadyz, listOrganizations, login, logout, type Options } from '../sdk.gen';
+import type { GetCurrentUserData, GetCurrentUserError, GetCurrentUserResponse, GetInstanceStatusData, GetInstanceStatusError, GetInstanceStatusResponse, GetLivezData, GetLivezError, GetOrganizationData, GetOrganizationError, GetOrganizationResponse, GetReadyzData, GetReadyzError, ListOrganizationsData, ListOrganizationsError, ListOrganizationsResponse, LoginData, LoginError, LoginResponse, LogoutData, LogoutError, LogoutResponse } from '../types.gen';
 
 /**
  * Sign in with email and password and start a web User Session
@@ -89,6 +89,44 @@ export const getInstanceStatusOptions = (options?: Options<GetInstanceStatusData
         return data;
     },
     queryKey: getInstanceStatusQueryKey(options)
+});
+
+export const listOrganizationsQueryKey = (options?: Options<ListOrganizationsData>) => createQueryKey('listOrganizations', options);
+
+/**
+ * List the Organizations where the Principal holds an Organization Membership
+ *
+ * Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
+ */
+export const listOrganizationsOptions = (options?: Options<ListOrganizationsData>) => queryOptions<ListOrganizationsResponse, ListOrganizationsError, ListOrganizationsResponse, ReturnType<typeof listOrganizationsQueryKey>>({
+    queryFn: async ({ queryKey, signal }) => {
+        const { data } = await listOrganizations({
+            ...options,
+            ...queryKey[0],
+            signal,
+            throwOnError: true
+        });
+        return data;
+    },
+    queryKey: listOrganizationsQueryKey(options)
+});
+
+export const getOrganizationQueryKey = (options: Options<GetOrganizationData>) => createQueryKey('getOrganization', options);
+
+/**
+ * Read one Organization where the Principal holds an Organization Membership
+ */
+export const getOrganizationOptions = (options: Options<GetOrganizationData>) => queryOptions<GetOrganizationResponse, GetOrganizationError, GetOrganizationResponse, ReturnType<typeof getOrganizationQueryKey>>({
+    queryFn: async ({ queryKey, signal }) => {
+        const { data } = await getOrganization({
+            ...options,
+            ...queryKey[0],
+            signal,
+            throwOnError: true
+        });
+        return data;
+    },
+    queryKey: getOrganizationQueryKey(options)
 });
 
 export const getCurrentUserQueryKey = (options?: Options<GetCurrentUserData>) => createQueryKey('getCurrentUser', options);

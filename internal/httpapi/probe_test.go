@@ -61,11 +61,9 @@ func newProbeAPI(t *testing.T, logs *bytes.Buffer) *httpapi.API {
 	if logs != nil {
 		logger = logging.New(logs, slog.LevelInfo)
 	}
-	api := httpapi.New(httpapi.Options{
-		Sessions:               staticSessions{},
-		Logger:                 logger,
-		Instance:               staticInstanceState{},
-		BootstrapTokenRequired: true,
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logger
+		opts.BootstrapTokenRequired = true
 	})
 	registerProbe(t, api)
 	return api
@@ -74,9 +72,9 @@ func newProbeAPI(t *testing.T, logs *bytes.Buffer) *httpapi.API {
 func registerTemplatedProbe(t *testing.T, api *httpapi.API) {
 	t.Helper()
 	httpapi.Register[struct{}, probeOutput](api, httpapi.AuthUser, huma.Operation{
-		OperationID: "getOrganizationProbe",
+		OperationID: "getTemplatedProbe",
 		Method:      http.MethodGet,
-		Path:        "/api/v1/organizations/{organization_id}",
+		Path:        "/api/v1/probe/{probe_id}",
 	}, func(context.Context, *struct{}) (*probeOutput, error) {
 		return &probeOutput{Body: probeResult{OK: true}}, nil
 	})
@@ -98,7 +96,7 @@ func TestUnknownRoutesAndMethodsReturnRFC9457Problems(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+			api := newTestAPI()
 			registerTemplatedProbe(t, api)
 			rec := httptest.NewRecorder()
 			api.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
@@ -328,14 +326,14 @@ func TestRequestLogsUseMatchedRoutePatternInsteadOfRawPath(t *testing.T) {
 	registerTemplatedProbe(t, api)
 
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/organizations/"+markers.Key, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/probe/"+markers.Key, nil)
 	req.Header.Set("Cookie", "__Host-scytale_session=test-session")
 	api.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("templated route status = %d, want 200 (%s)", rec.Code, rec.Body.String())
 	}
 	output := logs.String()
-	if !strings.Contains(output, `"route":"/api/v1/organizations/{organization_id}"`) {
+	if !strings.Contains(output, `"route":"/api/v1/probe/{probe_id}"`) {
 		t.Errorf("logs = %s, want matched route pattern", output)
 	}
 	checker.Check(t, "logs", output)
@@ -418,7 +416,7 @@ func expectedSecurity(mode httpapi.AuthMode) []map[string][]string {
 }
 
 func TestEveryOperationDeclaresAuthenticationMode(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := newTestAPI()
 	if err := api.ValidateAuthModes(); err != nil {
 		t.Fatalf("ValidateAuthModes() error = %v", err)
 	}
@@ -449,7 +447,7 @@ func TestEveryOperationDeclaresAuthenticationMode(t *testing.T) {
 }
 
 func TestProtectedOperationsDocumentTheirSecurityRequirements(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := newTestAPI()
 	noContent := func(context.Context, *struct{}) (*probeOutput, error) {
 		return &probeOutput{}, nil
 	}
@@ -481,7 +479,7 @@ func TestProtectedOperationsDocumentTheirSecurityRequirements(t *testing.T) {
 }
 
 func TestRegisterRejectsMissingOrInvalidAuthMode(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := newTestAPI()
 	handler := func(context.Context, *struct{}) (*probeOutput, error) { return &probeOutput{}, nil }
 	for _, mode := range []httpapi.AuthMode{"", "everyone"} {
 		func() {
@@ -541,6 +539,16 @@ func TestNoOperationLeaksPlantedMarkers(t *testing.T) {
 		},
 		"GET /api/v1/users/me": func(markers testleak.Markers) *http.Request {
 			req := leakRequest(http.MethodGet, "/api/v1/users/me?token="+url.QueryEscape(markers.Token), markers)
+			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)
+			return req
+		},
+		"GET /api/v1/organizations": func(markers testleak.Markers) *http.Request {
+			req := leakRequest(http.MethodGet, "/api/v1/organizations?token="+url.QueryEscape(markers.Token), markers)
+			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)
+			return req
+		},
+		"GET /api/v1/organizations/{organization_id}": func(markers testleak.Markers) *http.Request {
+			req := leakRequest(http.MethodGet, "/api/v1/organizations/"+markers.Key+"?token="+url.QueryEscape(markers.Token), markers)
 			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)
 			return req
 		},
@@ -673,6 +681,179 @@ func decodeProblemDocument(t *testing.T, rec *httptest.ResponseRecorder, wantCod
 		doc.Errors = append(doc.Errors, fields)
 	}
 	return doc
+}
+
+func TestParameterizedAndLiteralRoutesResolveLikeServeMux(t *testing.T) {
+	const (
+		literalPath = "/api/v1/probe/current"
+		paramPath   = "/api/v1/probe/{probe_id}"
+	)
+	okHandler := func(context.Context, *struct{}) (*probeOutput, error) {
+		return &probeOutput{Body: probeResult{OK: true}}, nil
+	}
+	registerParam := func(api *httpapi.API, mode httpapi.AuthMode, id string) {
+		httpapi.Register[struct{}, probeOutput](api, mode, huma.Operation{
+			OperationID: id, Method: http.MethodGet, Path: paramPath,
+		}, okHandler)
+	}
+	registerLiteral := func(api *httpapi.API, mode httpapi.AuthMode, id string) {
+		httpapi.Register[struct{}, probeOutput](api, mode, huma.Operation{
+			OperationID: id, Method: http.MethodGet, Path: literalPath,
+		}, okHandler)
+	}
+
+	for _, order := range []string{"literal registered first", "parameterized registered first"} {
+		t.Run(order, func(t *testing.T) {
+			var logs bytes.Buffer
+			api := newTestAPI(func(opts *httpapi.Options) {
+				opts.Logger = logging.New(&logs, slog.LevelInfo)
+			})
+			if order == "literal registered first" {
+				registerLiteral(api, httpapi.AuthPublic, "literalProbe")
+				registerParam(api, httpapi.AuthUser, "paramProbe")
+			} else {
+				registerParam(api, httpapi.AuthUser, "paramProbe")
+				registerLiteral(api, httpapi.AuthPublic, "literalProbe")
+			}
+
+			serve := func(method, path string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				api.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+				return rec
+			}
+
+			// The literal route is public, so an unauthenticated GET or HEAD must
+			// reach it rather than the protected parameterized route.
+			rec := serve(http.MethodGet, literalPath)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET literal status = %d, want 200 (literal route lost to parameterized route)", rec.Code)
+			}
+			if !strings.Contains(logs.String(), `"route":"`+literalPath+`"`) {
+				t.Errorf("logs = %s, want route label %q", logs.String(), literalPath)
+			}
+
+			logs.Reset()
+			rec = serve(http.MethodHead, literalPath)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HEAD literal status = %d, want 200", rec.Code)
+			}
+
+			logs.Reset()
+			rec = serve(http.MethodGet, "/api/v1/probe/other")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("GET parameterized status = %d, want 401 (parameterized route lost to literal route)", rec.Code)
+			}
+			if !strings.Contains(logs.String(), `"route":"`+paramPath+`"`) {
+				t.Errorf("logs = %s, want route label %q", logs.String(), paramPath)
+			}
+
+			rec = serve(http.MethodHead, "/api/v1/probe/other")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("HEAD parameterized status = %d, want 401", rec.Code)
+			}
+		})
+	}
+
+	t.Run("method-specific literal does not shadow a parameterized route for another method", func(t *testing.T) {
+		var logs bytes.Buffer
+		api := newTestAPI(func(opts *httpapi.Options) {
+			opts.Logger = logging.New(&logs, slog.LevelInfo)
+		})
+		httpapi.Register[struct{}, probeOutput](api, httpapi.AuthPublic, huma.Operation{
+			OperationID: "literalPostProbe", Method: http.MethodPost, Path: literalPath,
+		}, func(context.Context, *struct{}) (*probeOutput, error) {
+			return &probeOutput{Body: probeResult{OK: true}}, nil
+		})
+		registerParam(api, httpapi.AuthUser, "paramProbe")
+
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, literalPath, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET literal path status = %d, want 401 from the GET parameterized route", rec.Code)
+		}
+		if !strings.Contains(logs.String(), `"route":"`+paramPath+`"`) {
+			t.Errorf("logs = %s, want the GET route pattern %q", logs.String(), paramPath)
+		}
+	})
+}
+
+func TestNonCanonicalPathsAreNeverAuthenticatedOrMethodMatched(t *testing.T) {
+	var logs bytes.Buffer
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logging.New(&logs, slog.LevelInfo)
+	})
+	registerTemplatedProbe(t, api)
+
+	for _, path := range []string{
+		"/api/v1/organizations/..",
+		"/api/v1/organizations/.",
+		"/api/v1/probe/..",
+		"/api/v1/probe/.",
+	} {
+		for _, tc := range []struct {
+			name          string
+			method        string
+			authenticated bool
+		}{
+			{"anonymous GET", http.MethodGet, false},
+			{"authenticated GET", http.MethodGet, true},
+			{"anonymous POST", http.MethodPost, false},
+			{"authenticated POST", http.MethodPost, true},
+		} {
+			t.Run(path+" "+tc.name, func(t *testing.T) {
+				logs.Reset()
+				req := httptest.NewRequest(tc.method, path, nil)
+				if tc.authenticated {
+					req.Header.Set("Cookie", "__Host-scytale_session=test-session")
+				}
+				rec := httptest.NewRecorder()
+				api.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusNotFound {
+					t.Fatalf("status = %d, want 404 problem fallback (%s)", rec.Code, rec.Body.String())
+				}
+				if allow := rec.Header().Get("Allow"); allow != "" {
+					t.Errorf("Allow = %q, want no Allow header on a non-canonical path", allow)
+				}
+				if location := rec.Header().Get("Location"); location != "" {
+					t.Errorf("Location = %q, want no redirect", location)
+				}
+				decodeProblemDocument(t, rec, httpapi.CodeNotFound)
+				output := logs.String()
+				if strings.Contains(output, `"route":"/api/v1/probe/{probe_id}"`) || strings.Contains(output, `"route":"/api/v1/organizations/{organization_id}"`) {
+					t.Errorf("logs = %s, want no parameterized route label for a non-canonical path", output)
+				}
+				if !strings.Contains(output, `"route":"unmatched"`) {
+					t.Errorf("logs = %s, want route label unmatched", output)
+				}
+			})
+		}
+	}
+}
+
+func TestAllowHeaderListsEachMethodOnceAcrossOverlappingRoutes(t *testing.T) {
+	var logs bytes.Buffer
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logging.New(&logs, slog.LevelInfo)
+	})
+	httpapi.Register[struct{}, probeOutput](api, httpapi.AuthPublic, huma.Operation{
+		OperationID: "literalAllowProbe",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/probe/current",
+	}, func(context.Context, *struct{}) (*probeOutput, error) {
+		return &probeOutput{Body: probeResult{OK: true}}, nil
+	})
+	registerTemplatedProbe(t, api)
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/probe/current", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405 (%s)", rec.Code, rec.Body.String())
+	}
+	if allow := rec.Header().Get("Allow"); allow != "GET" {
+		t.Errorf("Allow = %q, want a single GET for overlapping literal and parameterized routes", allow)
+	}
+	decodeProblemDocument(t, rec, httpapi.CodeMethodNotAllowed)
 }
 
 func operationAt(t *testing.T, item *huma.PathItem, method string) *huma.Operation {

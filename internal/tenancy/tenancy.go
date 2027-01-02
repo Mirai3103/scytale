@@ -58,6 +58,20 @@ var ErrRoleNotFound = errors.New("organization role not found")
 // already taken by another Organization in the Instance.
 var ErrSlugInUse = errors.New("organization slug is already in use")
 
+// ErrOrganizationNotFound reports that the Organization does not exist or the
+// Principal holds no Organization Membership in it. Both cases return the same
+// error so a Principal cannot tell them apart.
+var ErrOrganizationNotFound = errors.New("organization not found")
+
+// ErrInvalidOrganizationID reports a malformed or non-canonical Organization
+// ID. The error never echoes the submitted value.
+var ErrInvalidOrganizationID = errors.New("organization ID must be a canonical lowercase UUID")
+
+// ErrUnsupportedPrincipal reports a Principal kind that a tenancy operation
+// does not authorize yet. It fails closed until Machine Identities arrive in
+// milestone 3.
+var ErrUnsupportedPrincipal = errors.New("principal kind is not supported")
+
 // Options configures a Service. Audit is required: every Organization creation
 // writes organization.created in the caller's transaction.
 type Options struct {
