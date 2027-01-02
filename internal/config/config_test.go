@@ -399,6 +399,58 @@ func TestParseMigrateUnreadableFileNamesSettingOnly(t *testing.T) {
 	}
 }
 
+func TestParseMigrateUnknownScytaleSettingWarns(t *testing.T) {
+	_, warnings, err := parseMigrate(t, []string{
+		"SCYTALE_MIGRATE_DATABASE_URL=" + baseDB,
+		"SCYTALE_TYPO=whatever",
+		"OTHER_VAR=ignored",
+	})
+	if err != nil {
+		t.Fatalf("ParseMigrate() error = %v", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "SCYTALE_TYPO") {
+		t.Errorf("warnings = %v, want one warning naming SCYTALE_TYPO", warnings)
+	}
+	if strings.Contains(warnings[0], "whatever") {
+		t.Errorf("warning %q leaks value", warnings[0])
+	}
+}
+
+func TestParseMigrateDatabaseConnectionWarning(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		warning bool
+	}{
+		{"local no sslmode", "postgres://u:p@localhost:5432/db", false},
+		{"loopback IP", "postgres://u:p@127.0.0.1:5432/db?sslmode=disable", false},
+		{"remote disable", "postgres://u:p@db.example.com:5432/db?sslmode=disable", true},
+		{"remote verify-full", "postgres://u:p@db.example.com:5432/db?sslmode=verify-full", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, warnings, err := parseMigrate(t, []string{
+				"SCYTALE_MIGRATE_DATABASE_URL=" + tc.url,
+			})
+			if err != nil {
+				t.Fatalf("ParseMigrate() error = %v", err)
+			}
+			got := false
+			for _, warning := range warnings {
+				if strings.Contains(warning, "SCYTALE_MIGRATE_DATABASE_URL") && strings.Contains(warning, "verify-full") {
+					got = true
+				}
+				if strings.Contains(warning, tc.url) {
+					t.Errorf("warning %q leaks the database URL", warning)
+				}
+			}
+			if got != tc.warning {
+				t.Errorf("warning = %v, want %v (warnings: %v)", got, tc.warning, warnings)
+			}
+		})
+	}
+}
+
 func TestParseAcceptsPoolOnlyOptions(t *testing.T) {
 	cfg, warnings, err := parse(t, []string{
 		"SCYTALE_DATABASE_URL=postgres://scytale:postgres@localhost:5432/scytale?sslmode=disable&pool_max_conns=5",

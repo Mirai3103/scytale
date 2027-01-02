@@ -5,9 +5,15 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// schemaReleaseIntroducedVersion is the migration that creates the
+// schema_release table. Before it, release tracking does not exist; from it on,
+// the table must exist and record every applied migration.
+const schemaReleaseIntroducedVersion int64 = 3
 
 // SchemaState describes how the database schema relates to this server build.
 type SchemaState int
@@ -19,8 +25,14 @@ const (
 	// SchemaStateBehind means the database has not applied every embedded
 	// migration.
 	SchemaStateBehind
-	// SchemaStateAhead means the database applied a migration this build does
-	// not embed, such as after a mistaken rollback to an older binary.
+	// SchemaStateCompatibleAhead means the database applied migrations this
+	// build does not embed, but it is a released build, every applied version
+	// is tracked, and the recorded minimum release is this build or older.
+	SchemaStateCompatibleAhead
+	// SchemaStateAhead means the database applied migrations this build cannot
+	// verify: either a development build (no release identity) sees a schema
+	// with unembedded migrations, or an applied migration has no
+	// schema_release row.
 	SchemaStateAhead
 	// SchemaStateNeedsNewerRelease means the schema records an oldest usable
 	// release newer than this server's release.
@@ -42,43 +54,79 @@ type schemaReleaseRecord struct {
 	minimum Release
 }
 
+// querier is the query surface shared by *pgxpool.Pool and *pgx.Conn.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
 // InspectSchema compares the database schema with the embedded migrations and
 // with release. A schema ahead of the embedded set or requiring a newer
 // release is reported regardless of auto-migration; callers decide what to do
-// about SchemaBehind.
+// about SchemaStateBehind.
 //
-// When the schema_release table exists, every embedded migration at or below
-// the applied version must have recorded its minimum release.
+// When the database is at or beyond schemaReleaseIntroducedVersion, the
+// schema_release table must exist. For schemas newer than the embedded set,
+// every applied migration must have a schema_release row and the build must
+// be a released identity that satisfies the newest recorded minimum release;
+// otherwise the schema is not usable.
 func InspectSchema(ctx context.Context, pool *pgxpool.Pool, release Release) (SchemaInfo, error) {
 	latest, err := latestVersion()
 	if err != nil {
 		return SchemaInfo{}, err
 	}
-	applied, err := appliedVersion(ctx, pool)
+	versions, err := appliedVersions(ctx, pool)
 	if err != nil {
 		return SchemaInfo{}, err
 	}
-	info := SchemaInfo{AppliedVersion: applied, LatestVersion: latest}
-	if applied > latest {
-		info.State = SchemaStateAhead
-		return info, nil
+	applied := int64(0)
+	if len(versions) > 0 {
+		applied = versions[len(versions)-1]
 	}
+	info := SchemaInfo{AppliedVersion: applied, LatestVersion: latest}
 
 	records, tracked, err := schemaReleaseRecords(ctx, pool, applied)
 	if err != nil {
 		return SchemaInfo{}, err
 	}
+	if applied > latest {
+		if !tracked {
+			info.State = SchemaStateAhead
+			return info, nil
+		}
+		if !allAppliedTracked(records, versions) {
+			info.State = SchemaStateAhead
+			return info, nil
+		}
+		if err := verifyTrackedRecords(records, latest); err != nil {
+			return SchemaInfo{}, err
+		}
+		required := newestRequiredRelease(records)
+		if required != nil {
+			info.RequiredRelease = required.String()
+			if !release.AtLeast(*required) {
+				info.State = SchemaStateNeedsNewerRelease
+				return info, nil
+			}
+		}
+		if !release.released {
+			info.State = SchemaStateAhead
+			return info, nil
+		}
+		info.State = SchemaStateCompatibleAhead
+		return info, nil
+	}
+
 	if tracked {
 		if err := verifyTrackedRecords(records, applied); err != nil {
 			return SchemaInfo{}, err
 		}
-	}
-	required := newestRequiredRelease(records)
-	if required != nil {
-		info.RequiredRelease = required.String()
-		if !release.AtLeast(*required) {
-			info.State = SchemaStateNeedsNewerRelease
-			return info, nil
+		required := newestRequiredRelease(records)
+		if required != nil {
+			info.RequiredRelease = required.String()
+			if !release.AtLeast(*required) {
+				info.State = SchemaStateNeedsNewerRelease
+				return info, nil
+			}
 		}
 	}
 	if applied == latest {
@@ -90,8 +138,8 @@ func InspectSchema(ctx context.Context, pool *pgxpool.Pool, release Release) (Sc
 }
 
 // SchemaCurrent reports whether the database has exactly the newest embedded
-// migration applied. Readiness uses it: an old schema and a newer schema both
-// make the server not ready.
+// migration applied. Readiness uses InspectSchema instead: a released build
+// can be ready on a compatible schema ahead of its embedded migrations.
 func SchemaCurrent(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	latest, err := latestVersion()
 	if err != nil {
@@ -104,17 +152,56 @@ func SchemaCurrent(ctx context.Context, pool *pgxpool.Pool) (bool, error) {
 	return applied == latest, nil
 }
 
+// appliedVersions returns the applied goose migration versions greater than
+// zero, ordered by version. A missing goose_db_version table means no
+// migrations have been applied.
+func appliedVersions(ctx context.Context, q querier) ([]int64, error) {
+	rows, err := q.Query(ctx, `SELECT version_id FROM goose_db_version WHERE is_applied AND version_id > 0 ORDER BY version_id`)
+	if err != nil {
+		if isUndefinedTable(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read schema version: %w", err)
+	}
+	defer rows.Close()
+	var versions []int64
+	for rows.Next() {
+		var version int64
+		if err := rows.Scan(&version); err != nil {
+			if isUndefinedTable(err) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("read schema version: %w", err)
+		}
+		versions = append(versions, version)
+	}
+	if err := rows.Err(); err != nil {
+		if isUndefinedTable(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read schema version: %w", err)
+	}
+	return versions, nil
+}
+
+func isUndefinedTable(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == undefinedTableCode
+}
+
 // schemaReleaseRecords reads the release records for applied migrations.
-// tracked is false when the database predates the schema_release table.
-func schemaReleaseRecords(ctx context.Context, pool *pgxpool.Pool, applied int64) ([]schemaReleaseRecord, bool, error) {
+// tracked is false only when the database predates the schema_release table.
+// A database at or beyond schemaReleaseIntroducedVersion must have the table;
+// a missing table there is an error rather than silently disabling release
+// checks.
+func schemaReleaseRecords(ctx context.Context, q querier, applied int64) ([]schemaReleaseRecord, bool, error) {
 	if applied <= 0 {
 		return nil, false, nil
 	}
-	rows, err := pool.Query(ctx, `SELECT version, migration, minimum_release FROM schema_release WHERE version <= $1 ORDER BY version`, applied)
+	rows, err := q.Query(ctx, `SELECT version, migration, minimum_release FROM schema_release WHERE version <= $1 ORDER BY version`, applied)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == undefinedTableCode {
-			return nil, false, nil
+		if isUndefinedTable(err) {
+			return missingReleaseRecords(applied)
 		}
 		return nil, false, fmt.Errorf("read schema release records: %w", err)
 	}
@@ -127,6 +214,9 @@ func schemaReleaseRecords(ctx context.Context, pool *pgxpool.Pool, applied int64
 			minimum   string
 		)
 		if err := rows.Scan(&version, &migration, &minimum); err != nil {
+			if isUndefinedTable(err) {
+				return missingReleaseRecords(applied)
+			}
 			return nil, false, fmt.Errorf("read schema release records: %w", err)
 		}
 		parsed, err := ParseRelease(minimum)
@@ -136,9 +226,34 @@ func schemaReleaseRecords(ctx context.Context, pool *pgxpool.Pool, applied int64
 		records = append(records, schemaReleaseRecord{version: version, name: migration, minimum: parsed})
 	}
 	if err := rows.Err(); err != nil {
+		if isUndefinedTable(err) {
+			return missingReleaseRecords(applied)
+		}
 		return nil, false, fmt.Errorf("read schema release records: %w", err)
 	}
 	return records, true, nil
+}
+
+func missingReleaseRecords(applied int64) ([]schemaReleaseRecord, bool, error) {
+	if applied < schemaReleaseIntroducedVersion {
+		return nil, false, nil
+	}
+	return nil, false, fmt.Errorf("schema_release table is missing at schema version %d", applied)
+}
+
+// allAppliedTracked reports whether every applied goose migration version has
+// a schema_release record.
+func allAppliedTracked(records []schemaReleaseRecord, versions []int64) bool {
+	tracked := make(map[int64]struct{}, len(records))
+	for _, record := range records {
+		tracked[record.version] = struct{}{}
+	}
+	for _, version := range versions {
+		if _, ok := tracked[version]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyTrackedRecords checks that every embedded migration at or below the
@@ -172,7 +287,7 @@ func verifyTrackedRecords(records []schemaReleaseRecord, applied int64) error {
 func newestRequiredRelease(records []schemaReleaseRecord) *Release {
 	var newest *Release
 	for _, record := range records {
-		if newest == nil || newest.OlderThan(record.minimum) {
+		if newest == nil || newest.olderThan(record.minimum) {
 			minimum := record.minimum
 			newest = &minimum
 		}

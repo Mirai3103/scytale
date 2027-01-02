@@ -134,14 +134,11 @@ func serve(
 		if err := pool.Ping(ctx); err != nil {
 			return err
 		}
-		current, err := postgres.SchemaCurrent(ctx, pool)
+		info, err := postgres.InspectSchema(ctx, pool, release)
 		if err != nil {
 			return err
 		}
-		if !current {
-			return errors.New("schema is not current")
-		}
-		return nil
+		return usableSchemaError(info, release)
 	})
 
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
@@ -248,9 +245,10 @@ func logServeError(logger *slog.Logger, err error) {
 	}
 }
 
-// applyStartup checks the schema against this build, applies migrations when
-// enabled and needed, then re-checks. A schema ahead of this build or
-// requiring a newer release is refused with or without auto-migration.
+// applyStartup checks the schema against this build and, when auto-migration
+// is enabled, applies migrations only if the schema is behind. A schema ahead
+// of this build or requiring a newer release is refused with or without
+// auto-migration.
 func applyStartup(
 	ctx context.Context,
 	cfg config.Config,
@@ -265,14 +263,15 @@ func applyStartup(
 	if err != nil {
 		return fmt.Errorf("check database schema: %w", err)
 	}
-	if err := incompatibleSchemaError(info, release); err != nil {
-		return err
-	}
-	if !cfg.AutoMigrate {
-		if info.State != postgres.SchemaStateCurrent {
+	switch info.State {
+	case postgres.SchemaStateCurrent, postgres.SchemaStateCompatibleAhead:
+		return nil
+	case postgres.SchemaStateBehind:
+		if !cfg.AutoMigrate {
 			return errors.New(`database schema is out of date and automatic migration is disabled; run "scytale-server migrate" to apply migrations`)
 		}
-		return nil
+	case postgres.SchemaStateAhead, postgres.SchemaStateNeedsNewerRelease:
+		return incompatibleSchemaError(info, release)
 	}
 	if err := migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrate database: %w", err)
@@ -281,13 +280,25 @@ func applyStartup(
 	if err != nil {
 		return fmt.Errorf("check database schema: %w", err)
 	}
-	if err := incompatibleSchemaError(info, release); err != nil {
-		return err
-	}
-	if info.State != postgres.SchemaStateCurrent {
-		return errors.New("database schema is out of date after migration")
+	if err := usableSchemaError(info, release); err != nil {
+		return fmt.Errorf("database schema is not usable after migration: %w", err)
 	}
 	return nil
+}
+
+// usableSchemaError reports whether the running server may use the schema:
+// current or a compatible schema ahead. A behind schema, an unverifiable
+// schema ahead, or one requiring a newer release is not usable.
+func usableSchemaError(info postgres.SchemaInfo, release postgres.Release) error {
+	switch info.State {
+	case postgres.SchemaStateCurrent, postgres.SchemaStateCompatibleAhead:
+		return nil
+	case postgres.SchemaStateBehind:
+		return errors.New("database schema is behind this build")
+	case postgres.SchemaStateAhead, postgres.SchemaStateNeedsNewerRelease:
+		return incompatibleSchemaError(info, release)
+	}
+	return errors.New("database schema is not usable")
 }
 
 func incompatibleSchemaError(info postgres.SchemaInfo, release postgres.Release) error {
@@ -296,7 +307,7 @@ func incompatibleSchemaError(info postgres.SchemaInfo, release postgres.Release)
 		return fmt.Errorf("database schema version %d is newer than the newest migration in this build (%d)", info.AppliedVersion, info.LatestVersion)
 	case postgres.SchemaStateNeedsNewerRelease:
 		return fmt.Errorf("database schema requires scytale-server release %s or newer; this build is %s", info.RequiredRelease, release.String())
-	case postgres.SchemaStateCurrent, postgres.SchemaStateBehind:
+	case postgres.SchemaStateCurrent, postgres.SchemaStateBehind, postgres.SchemaStateCompatibleAhead:
 		return nil
 	}
 	return nil

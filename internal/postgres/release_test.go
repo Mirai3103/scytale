@@ -95,8 +95,5 @@ func TestDevelopmentReleaseCountsAsNewest(t *testing.T) {
 		if !release.AtLeast(minimum) {
 			t.Errorf("%s.AtLeast(99.0.0) = false, want true", name)
 		}
-		if release.OlderThan(minimum) {
-			t.Errorf("%s.OlderThan(99.0.0) = true, want false", name)
-		}
 	}
 }

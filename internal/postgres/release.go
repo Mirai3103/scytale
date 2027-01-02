@@ -82,17 +82,9 @@ func (r Release) AtLeast(minimum Release) bool {
 	return r.patch >= minimum.patch
 }
 
-// OlderThan reports whether this released version predates other. Development
-// builds are never older than anything.
-func (r Release) OlderThan(other Release) bool {
-	if !r.released || !other.released {
-		return false
-	}
-	if r.major != other.major {
-		return r.major < other.major
-	}
-	if r.minor != other.minor {
-		return r.minor < other.minor
-	}
-	return r.patch < other.patch
+// olderThan reports whether this release predates other, consistent with
+// AtLeast: development builds count as the newest release and are never older
+// than anything.
+func (r Release) olderThan(other Release) bool {
+	return !r.AtLeast(other)
 }

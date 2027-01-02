@@ -231,8 +231,8 @@ func databaseBeforeSchemaReleaseForTest(t *testing.T) string {
 	if _, err := pool.Exec(ctx, `DROP TABLE schema_release`); err != nil {
 		t.Fatalf("drop schema_release: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM goose_db_version WHERE version_id = 3`); err != nil {
-		t.Fatalf("remove migration 3 record: %v", err)
+	if _, err := pool.Exec(ctx, `DELETE FROM goose_db_version WHERE version_id >= 3`); err != nil {
+		t.Fatalf("remove migration 3 and later records: %v", err)
 	}
 	return databaseURL
 }
@@ -297,6 +297,113 @@ func waitForAdvisoryLockCountsForTest(t *testing.T, pool *pgxpool.Pool, granted,
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("advisory locks granted=%d waiting=%d, want granted=%d waiting=%d", gotGranted, gotWaiting, granted, waiting)
+}
+
+func TestInspectSchemaCompatibleAhead(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.URL(t))
+	latest := appliedVersionForTest(t, pool)
+	future := latest + 1
+	if _, err := pool.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES ($1, true)`, future); err != nil {
+		t.Fatalf("record newer schema version: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO schema_release (version, migration, minimum_release) VALUES ($1, '00004_future', '1.0.0')`, future); err != nil {
+		t.Fatalf("record newer release floor: %v", err)
+	}
+
+	info, err := postgres.InspectSchema(ctx, pool, mustRelease(t, "1.0.0"))
+	if err != nil {
+		t.Fatalf("InspectSchema(1.0.0) error = %v", err)
+	}
+	if info.State != postgres.SchemaStateCompatibleAhead || info.AppliedVersion != future || info.LatestVersion != latest {
+		t.Fatalf("InspectSchema(1.0.0) = %+v, want compatible ahead at %d (latest %d)", info, future, latest)
+	}
+	if info.RequiredRelease != "1.0.0" {
+		t.Errorf("RequiredRelease = %q, want 1.0.0", info.RequiredRelease)
+	}
+
+	info, err = postgres.InspectSchema(ctx, pool, mustRelease(t, "0.9.9"))
+	if err != nil {
+		t.Fatalf("InspectSchema(0.9.9) error = %v", err)
+	}
+	if info.State != postgres.SchemaStateNeedsNewerRelease || info.RequiredRelease != "1.0.0" {
+		t.Fatalf("InspectSchema(0.9.9) = %+v, want needs newer release 1.0.0", info)
+	}
+
+	info, err = postgres.InspectSchema(ctx, pool, postgres.DevelopmentRelease())
+	if err != nil {
+		t.Fatalf("InspectSchema(dev) error = %v", err)
+	}
+	if info.State != postgres.SchemaStateAhead {
+		t.Fatalf("InspectSchema(dev) = %+v, want ahead for a schema with unembedded migrations", info)
+	}
+
+	if _, err := pool.Exec(ctx, `DELETE FROM schema_release WHERE version = $1`, future); err != nil {
+		t.Fatalf("remove future release row: %v", err)
+	}
+	info, err = postgres.InspectSchema(ctx, pool, mustRelease(t, "2.0.0"))
+	if err != nil {
+		t.Fatalf("InspectSchema with untracked migration error = %v", err)
+	}
+	if info.State != postgres.SchemaStateAhead {
+		t.Fatalf("InspectSchema with untracked migration = %+v, want ahead", info)
+	}
+
+	if _, err := pool.Exec(ctx, `DROP TABLE schema_release`); err != nil {
+		t.Fatalf("drop schema_release: %v", err)
+	}
+	if _, err := postgres.InspectSchema(ctx, pool, postgres.DevelopmentRelease()); err == nil || !strings.Contains(err.Error(), "schema_release table is missing") {
+		t.Errorf("InspectSchema with dropped schema_release error = %v, want missing table error", err)
+	}
+}
+
+func TestMigrateFailsOnInvalidMinimumRelease(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.URL(t))
+	if _, err := pool.Exec(ctx, `ALTER TABLE schema_release DROP CONSTRAINT schema_release_minimum_release_check`); err != nil {
+		t.Fatalf("drop minimum release check: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE schema_release SET minimum_release = '99999999999999999999.0.0' WHERE version = 3`); err != nil {
+		t.Fatalf("set overflowing minimum release: %v", err)
+	}
+	err := postgres.Migrate(ctx, pool)
+	if err == nil || !strings.Contains(err.Error(), "invalid minimum release") {
+		t.Errorf("Migrate() error = %v, want invalid minimum release error", err)
+	}
+}
+
+func TestMigrateReleasesAdvisoryLockAfterFailure(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.EmptyURL(t))
+	if _, err := pool.Exec(ctx, `CREATE TABLE instance (id integer)`); err != nil {
+		t.Fatalf("create conflicting table: %v", err)
+	}
+	if err := postgres.Migrate(ctx, pool); err == nil {
+		t.Fatal("Migrate() error = nil with conflicting instance table, want failure")
+	}
+	waitForAdvisoryLockCountsForTest(t, pool, 0, 0)
+}
+
+func TestMigrateFailsWhenUnlockReportsLockNotHeld(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.EmptyURL(t))
+	statements := []string{
+		`CREATE FUNCTION release_migration_lock() RETURNS event_trigger LANGUAGE plpgsql AS $$
+		 BEGIN
+		   PERFORM pg_advisory_unlock_all();
+		 END $$`,
+		`CREATE EVENT TRIGGER release_migration_lock ON ddl_command_end
+		 WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION release_migration_lock()`,
+	}
+	for _, statement := range statements {
+		if _, err := pool.Exec(ctx, statement); err != nil {
+			t.Fatalf("install lock-release trigger: %v", err)
+		}
+	}
+	err := postgres.Migrate(ctx, pool)
+	if err == nil || !strings.Contains(err.Error(), "migration lock was not held") {
+		t.Errorf("Migrate() error = %v, want error that the migration lock was not held", err)
+	}
 }
 
 func TestEmbeddedMigrationsAreForwardOnly(t *testing.T) {

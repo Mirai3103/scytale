@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Mirai3103/scytale/internal/postgres/migrations"
 	"github.com/jackc/pgx/v5"
@@ -19,11 +19,15 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-// MigrationLockKey is the fixed pg_advisory_lock key that serializes migration
-// runs across replicas. Migrate holds it as a session lock on a dedicated
-// connection that stays open for the whole run, so PgBouncer transaction mode
-// — which cannot hold session advisory locks — is unsupported (ADR-0010).
-const MigrationLockKey int64 = 0x736379746d696772 // "scyt migr"
+// migrationLockKey is the fixed pg_advisory_lock key that serializes migration
+// runs across replicas. Migrate holds it as a session lock on the same single
+// connection that runs goose, so the lock-holding session cannot go idle while
+// migrations are running. PgBouncer transaction mode — which cannot hold
+// session advisory locks — is unsupported (ADR-0010).
+const migrationLockKey int64 = 0x736379746d696772 // "scyt migr"
+
+// migrationUnlockTimeout bounds the explicit unlock after goose finishes.
+const migrationUnlockTimeout = 5 * time.Second
 
 // Migrate applies every embedded migration once, forward only. It holds the
 // session advisory lock for the whole run, so replicas starting together wait
@@ -31,20 +35,28 @@ const MigrationLockKey int64 = 0x736379746d696772 // "scyt migr"
 // in its own transaction (no migration opts out), and a failing migration
 // rolls back only its own transaction and returns an error.
 //
+// The lock and goose share one session: the stdlib pool allows at most one
+// connection, and the lock is taken on it before goose runs. After goose
+// finishes, Migrate explicitly unlocks with a bounded context and fails if the
+// lock is no longer held.
+//
 // It reuses the pool's resolved connection configuration so pool-only URL
-// options do not break the migration connections.
+// options do not break the migration connection.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	connConfig := pool.Config().ConnConfig
 	if connConfig == nil {
 		return errors.New("database pool has no connection configuration")
 	}
 
-	lockConn, err := pgx.ConnectConfig(ctx, connConfig)
-	if err != nil {
-		return fmt.Errorf("connect for migration lock: %w", err)
+	db := stdlib.OpenDB(*connConfig)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	defer func() { _ = db.Close() }()
+
+	if err := db.PingContext(ctx); err != nil {
+		return fmt.Errorf("connect for migration: %w", err)
 	}
-	defer func() { _ = lockConn.Close(context.Background()) }()
-	if _, err := lockConn.Exec(ctx, `SELECT pg_advisory_lock($1)`, MigrationLockKey); err != nil {
+	if _, err := db.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, migrationLockKey); err != nil {
 		return fmt.Errorf("acquire migration lock: %w", err)
 	}
 
@@ -52,7 +64,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return err
 	}
-	applied, err := appliedVersion(ctx, lockConn)
+	applied, err := appliedVersion(ctx, pool)
 	if err != nil {
 		return err
 	}
@@ -60,11 +72,6 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("database schema version %d is newer than the newest embedded migration (%d)", applied, latest)
 	}
 
-	db := stdlib.OpenDB(*connConfig)
-	defer func() { _ = db.Close() }()
-	if err := db.PingContext(ctx); err != nil {
-		return fmt.Errorf("connect for migration: %w", err)
-	}
 	provider, err := goose.NewProvider(goose.DialectPostgres, db, migrations.FS)
 	if err != nil {
 		return fmt.Errorf("prepare migrations: %w", err)
@@ -72,8 +79,30 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("apply migrations: %w", err)
 	}
-	if err := verifyReleaseRecords(ctx, db); err != nil {
+
+	applied, err = appliedVersion(ctx, pool)
+	if err != nil {
 		return err
+	}
+	records, tracked, err := schemaReleaseRecords(ctx, pool, applied)
+	if err != nil {
+		return err
+	}
+	if !tracked {
+		return errors.New("schema release records are missing after migration")
+	}
+	if err := verifyTrackedRecords(records, applied); err != nil {
+		return err
+	}
+
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationUnlockTimeout)
+	defer cancel()
+	var unlocked bool
+	if err := db.QueryRowContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, migrationLockKey).Scan(&unlocked); err != nil {
+		return fmt.Errorf("release migration lock: %w", err)
+	}
+	if !unlocked {
+		return errors.New("migration lock was not held at the end of the run")
 	}
 	return nil
 }
@@ -139,44 +168,4 @@ func latestVersion() (int64, error) {
 		}
 	}
 	return latest, nil
-}
-
-// verifyReleaseRecords enforces that every embedded migration recorded the
-// oldest release that can use the schema it produces. A migration that omits
-// its schema_release row fails the migration run instead of shipping
-// unguarded.
-func verifyReleaseRecords(ctx context.Context, db *sql.DB) error {
-	embedded, err := embeddedMigrationFiles()
-	if err != nil {
-		return err
-	}
-	rows, err := db.QueryContext(ctx, `SELECT version, migration FROM schema_release`)
-	if err != nil {
-		return fmt.Errorf("read schema release records: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	recorded := make(map[int64]string, len(embedded))
-	for rows.Next() {
-		var (
-			version int64
-			name    string
-		)
-		if err := rows.Scan(&version, &name); err != nil {
-			return fmt.Errorf("read schema release records: %w", err)
-		}
-		recorded[version] = name
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read schema release records: %w", err)
-	}
-	for _, file := range embedded {
-		name, ok := recorded[file.version]
-		if !ok {
-			return fmt.Errorf("migration %s does not record its minimum release in schema_release", file.name)
-		}
-		if name != file.name {
-			return fmt.Errorf("schema_release version %d names migration %q, want %q", file.version, name, file.name)
-		}
-	}
-	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -85,18 +86,18 @@ func waitForLog(t *testing.T, buf *lockedBuffer, msg string) map[string]any {
 }
 
 func TestServeListensBeforeMigratingThenBecomesReady(t *testing.T) {
-	databaseURL := testdb.URL(t)
+	databaseURL := testdb.EmptyURL(t)
 	cfg := testConfig(t, databaseURL, "127.0.0.1:0")
 	var logs lockedBuffer
 	logger := logging.New(&logs, slog.LevelInfo)
 
 	migrationStarted := make(chan struct{})
 	releaseMigration := make(chan struct{})
-	migrate := func(ctx context.Context, _ *pgxpool.Pool) error {
+	migrate := func(ctx context.Context, pool *pgxpool.Pool) error {
 		close(migrationStarted)
 		select {
 		case <-releaseMigration:
-			return nil
+			return postgres.Migrate(ctx, pool)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -692,9 +693,37 @@ func latestAppliedVersion(t *testing.T, pool *pgxpool.Pool) int64 {
 	return version
 }
 
+// addTrackedFutureMigration records one applied migration newer than this
+// build embeds and its schema_release row, simulating a database migrated by a
+// newer release. It returns the simulated migration version.
+func addTrackedFutureMigration(t *testing.T, pool *pgxpool.Pool, minimumRelease string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	version := latestAppliedVersion(t, pool) + 1
+	if _, err := pool.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES ($1, true)`, version); err != nil {
+		t.Fatalf("record future migration: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO schema_release (version, migration, minimum_release) VALUES ($1, $2, $3)`,
+		version, fmt.Sprintf("%05d_future", version), minimumRelease); err != nil {
+		t.Fatalf("record future migration minimum release: %v", err)
+	}
+	return version
+}
+
+func startupErrorMessage(t *testing.T, stderr string) string {
+	t.Helper()
+	var startupErr string
+	for _, entry := range parseBinaryLogs(t, stderr) {
+		if entry.Msg == "server error" {
+			startupErr = entry.Error
+		}
+	}
+	return startupErr
+}
+
 // databaseBeforeSchemaRelease creates a database at the schema just before
 // migration 3 (schema_release), as a database migrated by the previous build
-// would be. Migration 3 is then pending.
+// would be. Migration 3 and later are pending.
 func databaseBeforeSchemaRelease(t *testing.T) string {
 	t.Helper()
 	ctx := context.Background()
@@ -710,8 +739,8 @@ func databaseBeforeSchemaRelease(t *testing.T) string {
 	if _, err := pool.Exec(ctx, `DROP TABLE schema_release`); err != nil {
 		t.Fatalf("drop schema_release: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM goose_db_version WHERE version_id = 3`); err != nil {
-		t.Fatalf("remove migration 3 record: %v", err)
+	if _, err := pool.Exec(ctx, `DELETE FROM goose_db_version WHERE version_id >= 3`); err != nil {
+		t.Fatalf("remove migration 3 and later records: %v", err)
 	}
 	return databaseURL
 }
@@ -1115,6 +1144,150 @@ func TestBinaryDevBuildCountsAsNewestRelease(t *testing.T) {
 	}
 }
 
+func TestBinaryCompatibleAheadSchemaServesReleasedBuild(t *testing.T) {
+	bin := buildServerVersion(t, "1.0.0")
+	databaseURL := testdb.URL(t)
+	pool := openAdminPool(t, databaseURL)
+	latest := latestAppliedVersion(t, pool)
+	future := addTrackedFutureMigration(t, pool, "1.0.0")
+	if future != latest+1 {
+		t.Fatalf("future version = %d, want %d", future, latest+1)
+	}
+
+	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
+	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
+
+	srv := startServer(t, bin)
+	defer srv.stop()
+	if status := getStatus(t, "http://"+srv.address+"/readyz"); status != http.StatusOK {
+		t.Fatalf("GET /readyz on compatible ahead schema = %d, want 200", status)
+	}
+	if got := latestAppliedVersion(t, pool); got != future {
+		t.Fatalf("applied schema version = %d, want %d untouched", got, future)
+	}
+
+	if _, err := pool.Exec(context.Background(), `UPDATE schema_release SET minimum_release = '1.1.0' WHERE version = $1`, future); err != nil {
+		t.Fatalf("raise minimum release: %v", err)
+	}
+	if status := getStatus(t, "http://"+srv.address+"/readyz"); status != http.StatusServiceUnavailable {
+		t.Fatalf("GET /readyz after schema requires newer release = %d, want 503", status)
+	}
+}
+
+func TestBinaryRefusesNewerReleaseWhenSchemaAhead(t *testing.T) {
+	bin := buildServerVersion(t, "1.0.0")
+	for _, autoMigrate := range []string{"true", "false"} {
+		t.Run("auto_migrate_"+autoMigrate, func(t *testing.T) {
+			databaseURL := testdb.URL(t)
+			pool := openAdminPool(t, databaseURL)
+			addTrackedFutureMigration(t, pool, "1.1.0")
+			code, _, stderr := runBinary(t, bin, nil, cleanEnv(
+				"SCYTALE_DATABASE_URL="+databaseURL,
+				"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+				"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+				"SCYTALE_AUTO_MIGRATE="+autoMigrate,
+			))
+			if code == 0 {
+				t.Fatalf("release 1.0.0 exited 0 against a schema requiring 1.1.0; logs: %s", stderr)
+			}
+			startupErr := startupErrorMessage(t, stderr)
+			for _, want := range []string{"requires scytale-server release 1.1.0 or newer", "this build is 1.0.0"} {
+				if !strings.Contains(startupErr, want) {
+					t.Errorf("startup error %q does not contain %q", startupErr, want)
+				}
+			}
+		})
+	}
+}
+
+func TestBinaryRefusesUnverifiableSchemaAhead(t *testing.T) {
+	releasedBin := buildServerVersion(t, "1.0.0")
+	devBin := buildServer(t)
+
+	t.Run("released build with untracked applied migration", func(t *testing.T) {
+		for _, autoMigrate := range []string{"true", "false"} {
+			t.Run("auto_migrate_"+autoMigrate, func(t *testing.T) {
+				databaseURL := testdb.URL(t)
+				pool := openAdminPool(t, databaseURL)
+				latest := latestAppliedVersion(t, pool)
+				if _, err := pool.Exec(context.Background(), `INSERT INTO goose_db_version (version_id, is_applied) VALUES ($1, true)`, latest+1); err != nil {
+					t.Fatalf("record untracked migration: %v", err)
+				}
+				code, _, stderr := runBinary(t, releasedBin, nil, cleanEnv(
+					"SCYTALE_DATABASE_URL="+databaseURL,
+					"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+					"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+					"SCYTALE_AUTO_MIGRATE="+autoMigrate,
+				))
+				if code == 0 {
+					t.Fatalf("released build exited 0 with an untracked applied migration; logs: %s", stderr)
+				}
+				if startupErr := startupErrorMessage(t, stderr); !strings.Contains(startupErr, "newer than") {
+					t.Errorf("startup error %q does not refuse the unverifiable schema as ahead", startupErr)
+				}
+			})
+		}
+	})
+
+	t.Run("dev build with tracked compatible ahead migration", func(t *testing.T) {
+		databaseURL := testdb.URL(t)
+		pool := openAdminPool(t, databaseURL)
+		addTrackedFutureMigration(t, pool, "0.1.0")
+		code, _, stderr := runBinary(t, devBin, nil, cleanEnv(
+			"SCYTALE_DATABASE_URL="+databaseURL,
+			"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+			"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+		))
+		if code == 0 {
+			t.Fatalf("dev build exited 0 on a schema with unembedded migrations; logs: %s", stderr)
+		}
+		if startupErr := startupErrorMessage(t, stderr); !strings.Contains(startupErr, "newer than") {
+			t.Errorf("startup error %q does not refuse the dev build as ahead", startupErr)
+		}
+	})
+}
+
+func TestBinaryRefusesMissingSchemaReleaseTable(t *testing.T) {
+	bin := buildServerVersion(t, "0.0.9")
+	for _, autoMigrate := range []string{"true", "false"} {
+		t.Run("auto_migrate_"+autoMigrate, func(t *testing.T) {
+			databaseURL := testdb.URL(t)
+			pool := openAdminPool(t, databaseURL)
+			if _, err := pool.Exec(context.Background(), `DROP TABLE schema_release`); err != nil {
+				t.Fatalf("drop schema_release: %v", err)
+			}
+			code, _, stderr := runBinary(t, bin, nil, cleanEnv(
+				"SCYTALE_DATABASE_URL="+databaseURL,
+				"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+				"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+				"SCYTALE_AUTO_MIGRATE="+autoMigrate,
+			))
+			if code == 0 {
+				t.Fatalf("binary exited 0 with schema_release missing; logs: %s", stderr)
+			}
+			if startupErr := startupErrorMessage(t, stderr); !strings.Contains(startupErr, "schema_release table is missing") {
+				t.Errorf("startup error %q does not name the missing schema_release table", startupErr)
+			}
+		})
+	}
+}
+
+func TestBinaryRejectsInvalidBuildVersion(t *testing.T) {
+	bin := buildServerVersion(t, "bogus")
+	code, _, stderr := runBinary(t, bin, nil, cleanEnv())
+	if code != 1 {
+		t.Fatalf("binary with invalid build version exit = %d, want 1; logs: %s", code, stderr)
+	}
+	entries := parseBinaryLogs(t, stderr)
+	if len(entries) == 0 || entries[0].Msg != "invalid build version" {
+		t.Fatalf("logs = %s, want an invalid build version error", stderr)
+	}
+	if !strings.Contains(entries[0].Error, "invalid release") {
+		t.Errorf("error %q does not explain the invalid release", entries[0].Error)
+	}
+}
+
 func TestBinaryReplicasStartingTogetherWaitLiveNotReadyThenBothReady(t *testing.T) {
 	bin := buildServer(t)
 	databaseURL := databaseBeforeSchemaRelease(t)
@@ -1124,14 +1297,20 @@ func TestBinaryReplicasStartingTogetherWaitLiveNotReadyThenBothReady(t *testing.
 	if err != nil {
 		t.Fatalf("acquire lock connection: %v", err)
 	}
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, postgres.MigrationLockKey); err != nil {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
 		conn.Release()
-		t.Fatalf("hold migration advisory lock: %v", err)
+		t.Fatalf("begin lock transaction: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE goose_db_version IN SHARE MODE`); err != nil {
+		_ = tx.Rollback(ctx)
+		conn.Release()
+		t.Fatalf("lock goose_db_version: %v", err)
 	}
 	var unlockOnce sync.Once
 	unlock := func() {
 		unlockOnce.Do(func() {
-			_, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, postgres.MigrationLockKey)
+			_ = tx.Rollback(ctx)
 			conn.Release()
 		})
 	}
@@ -1154,7 +1333,7 @@ func TestBinaryReplicasStartingTogetherWaitLiveNotReadyThenBothReady(t *testing.
 			t.Fatalf("replica %d GET /readyz while migration is blocked = %d, want 503", i+1, status)
 		}
 	}
-	waitForAdvisoryLockCounts(t, lockerPool, 1, 2)
+	waitForAdvisoryLockCounts(t, lockerPool, 1, 1)
 	select {
 	case <-first.done:
 		t.Fatalf("first replica exited while waiting to migrate; logs:\n%s", first.logs.String())
@@ -1381,6 +1560,25 @@ func TestBinaryMigrateCommand(t *testing.T) {
 		}
 		if got := latestAppliedVersion(t, pool); got != latest+1 {
 			t.Errorf("schema version = %d, want %d unchanged", got, latest+1)
+		}
+	})
+
+	t.Run("exits with a JSON error when a migration fails", func(t *testing.T) {
+		databaseURL := testdb.EmptyURL(t)
+		pool := openAdminPool(t, databaseURL)
+		installInstanceInsertFailure(t, pool)
+		code, _, stderr := runBinary(t, bin, []string{"migrate"}, cleanEnv(
+			"SCYTALE_MIGRATE_DATABASE_URL="+databaseURL,
+		))
+		if code != 1 {
+			t.Fatalf("migrate exit = %d, want 1; logs: %s", code, stderr)
+		}
+		entries := parseBinaryLogs(t, stderr)
+		if len(entries) == 0 || entries[len(entries)-1].Msg != "migrate error" {
+			t.Fatalf("logs = %s, want a JSON migrate error", stderr)
+		}
+		if got := latestAppliedVersion(t, pool); got != 1 {
+			t.Errorf("applied schema version = %d, want 1 after the failing migration rolled back", got)
 		}
 	})
 
