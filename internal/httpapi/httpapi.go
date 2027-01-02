@@ -468,8 +468,13 @@ func (a *API) routeLabel(method, requestPath string) string {
 }
 
 // pathMatches reports whether requestPath matches an OpenAPI path pattern.
-// A "{name}" segment matches exactly one non-empty segment.
+// A "{name}" segment matches exactly one non-empty segment. Non-canonical
+// request paths never match: ServeMux path cleaning rules them out before
+// routing, so they must not reach authentication or method lookup either.
 func pathMatches(pattern, requestPath string) bool {
+	if !isCanonicalPath(requestPath) {
+		return false
+	}
 	patternSegments := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
 	pathSegments := strings.Split(strings.TrimPrefix(requestPath, "/"), "/")
 	if len(patternSegments) != len(pathSegments) {

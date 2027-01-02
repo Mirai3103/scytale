@@ -1,11 +1,10 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { HttpResponse, http } from "msw";
 import { describe, expect, it } from "vitest";
 import { getLastOrganizationId, getThemePreference } from "@/lib/storage";
-import { DEFAULT_ORGANIZATION_ID, organization, problem } from "@/test/fixtures";
+import { DEFAULT_ORGANIZATION_ID, organization } from "@/test/fixtures";
 import { renderAppAt } from "@/test/render-app";
-import { server } from "@/test/server";
+import { organizationHandlers, server } from "@/test/server";
 
 const zeta = organization({
   id: "0192f3a4-5b6c-7d8e-9f00-000000000099",
@@ -14,25 +13,7 @@ const zeta = organization({
 });
 
 function overrideTwoOrganizations() {
-  const organizations = [organization(), zeta];
-  server.use(
-    http.get("/api/v1/organizations", () => HttpResponse.json(organizations)),
-    http.get("/api/v1/organizations/:organizationId", ({ params }) => {
-      const found = organizations.find((item) => item.id === params.organizationId);
-      if (found) {
-        return HttpResponse.json(found);
-      }
-      return HttpResponse.json(
-        problem({
-          status: 404,
-          code: "not_found",
-          title: "Not Found",
-          detail: "The Organization was not found.",
-        }),
-        { status: 404 },
-      );
-    }),
-  );
+  server.use(...organizationHandlers([organization(), zeta]));
 }
 
 describe("app shell", () => {
@@ -95,12 +76,11 @@ describe("app shell", () => {
     expect(await screen.findByRole("heading", { name: "Projects", level: 1 })).toBeInTheDocument();
   });
 
-  it("shows no working navigation for an Organization the caller cannot access", async () => {
+  it("shows no working navigation for an Organization the Principal cannot access", async () => {
     renderAppAt("/orgs/0192f3a4-5b6c-7d8e-9f00-00000000beef/projects");
     expect(
       await screen.findByRole("heading", { name: "Not found, or you don't have access" }),
     ).toBeInTheDocument();
-    const nav = screen.getByRole("navigation", { name: "Primary" });
-    expect(within(nav).queryAllByRole("link")).toEqual([]);
+    expect(screen.queryByRole("navigation", { name: "Primary" })).not.toBeInTheDocument();
   });
 });

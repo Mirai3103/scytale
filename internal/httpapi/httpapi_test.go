@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Mirai3103/scytale/internal/authz"
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/logging"
@@ -57,11 +58,11 @@ func (s staticInstanceState) Initialized(context.Context) (bool, error) {
 // exercise the Organization API.
 type staticOrganizations struct{}
 
-func (staticOrganizations) ListUserOrganizations(context.Context, string) ([]tenancy.Organization, error) {
+func (staticOrganizations) ListOrganizations(context.Context, authz.Principal) ([]tenancy.Organization, error) {
 	return []tenancy.Organization{}, nil
 }
 
-func (staticOrganizations) GetUserOrganization(context.Context, string, string) (tenancy.Organization, error) {
+func (staticOrganizations) GetOrganization(context.Context, authz.Principal, string) (tenancy.Organization, error) {
 	return tenancy.Organization{}, tenancy.ErrOrganizationNotFound
 }
 
@@ -69,10 +70,25 @@ func discardLogger() *slog.Logger {
 	return logging.New(io.Discard, slog.LevelError)
 }
 
+// newTestAPI builds an API with the stubs and logging most HTTP tests need.
+// Tests change one option through mutate instead of repeating a literal.
+func newTestAPI(mutate ...func(*httpapi.Options)) *httpapi.API {
+	opts := httpapi.Options{
+		Organizations: staticOrganizations{},
+		Sessions:      staticSessions{},
+		Logger:        discardLogger(),
+		Instance:      staticInstanceState{},
+	}
+	for _, apply := range mutate {
+		apply(&opts)
+	}
+	return httpapi.New(opts)
+}
+
 func TestHealthEndpointsRevealNoDetailAndFollowReadiness(t *testing.T) {
 	checkErr := errors.New("database unavailable: secret detail")
 	health := httpapi.NewHealth(func(context.Context) error { return checkErr })
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := newTestAPI(func(opts *httpapi.Options) { opts.Health = health })
 
 	assertResponse(t, api, "/livez", http.StatusOK)
 	assertResponse(t, api, "/readyz", http.StatusServiceUnavailable)
@@ -95,7 +111,7 @@ func TestReadyzStopsCallingCheckAfterShutdownBegins(t *testing.T) {
 		return nil
 	})
 	health.MarkReady()
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := newTestAPI(func(opts *httpapi.Options) { opts.Health = health })
 
 	assertResponse(t, api, "/readyz", http.StatusOK)
 	health.BeginShutdown()
@@ -112,7 +128,7 @@ func TestReadyzPassesBoundedContextToCheck(t *testing.T) {
 		return nil
 	})
 	health.MarkReady()
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := newTestAPI(func(opts *httpapi.Options) { opts.Health = health })
 	assertResponse(t, api, "/readyz", http.StatusOK)
 	if !hasDeadline {
 		t.Error("readiness check context had no deadline")
@@ -125,11 +141,9 @@ func TestReadyzLogsFailureCauseButResponseBodyStaysEmpty(t *testing.T) {
 		return errors.New("database unavailable: backend detail")
 	})
 	health.MarkReady()
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-		Sessions: staticSessions{},
-		Logger:   logging.New(&buf, slog.LevelWarn),
-		Health:   health,
-		Instance: staticInstanceState{},
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logging.New(&buf, slog.LevelWarn)
+		opts.Health = health
 	})
 
 	rec := httptest.NewRecorder()
@@ -159,7 +173,10 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.New(&buf, slog.LevelInfo)
 	health := httpapi.NewHealth(func(context.Context) error { return nil })
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: logger, Health: health, Instance: staticInstanceState{}})
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logger
+		opts.Health = health
+	})
 
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
@@ -210,7 +227,7 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 }
 
 func TestRequestIDIsUniquePerRequest(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := newTestAPI()
 	seen := make(map[string]struct{})
 	for range 3 {
 		rec := httptest.NewRecorder()
@@ -239,11 +256,9 @@ func TestInstanceStatusReturnsOnlyInitializedAndBootstrapTokenRequired(t *testin
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-				Sessions:               staticSessions{},
-				Logger:                 discardLogger(),
-				Instance:               staticInstanceState{initialized: tc.initialized},
-				BootstrapTokenRequired: tc.bootstrapNeed,
+			api := newTestAPI(func(opts *httpapi.Options) {
+				opts.Instance = staticInstanceState{initialized: tc.initialized}
+				opts.BootstrapTokenRequired = tc.bootstrapNeed
 			})
 			rec := httptest.NewRecorder()
 			api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/instance/status", nil))
@@ -278,10 +293,8 @@ func TestInstanceStatusReturnsOnlyInitializedAndBootstrapTokenRequired(t *testin
 }
 
 func TestInstanceStatusMapsTypedDomainErrorTo503(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-		Sessions: staticSessions{},
-		Logger:   discardLogger(),
-		Instance: staticInstanceState{err: identity.ErrInstanceStateMissing},
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Instance = staticInstanceState{err: identity.ErrInstanceStateMissing}
 	})
 	rec := httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/instance/status", nil))
@@ -306,10 +319,9 @@ func TestInstanceStatusMapsTypedDomainErrorTo503(t *testing.T) {
 
 func TestUnmappedOperationErrorIsLoggedButNotReturned(t *testing.T) {
 	var logs bytes.Buffer
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-		Sessions: staticSessions{},
-		Logger:   logging.New(&logs, slog.LevelError),
-		Instance: staticInstanceState{err: errors.New("database exploded: secret backend detail")},
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logging.New(&logs, slog.LevelError)
+		opts.Instance = staticInstanceState{err: errors.New("database exploded: secret backend detail")}
 	})
 	rec := httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/instance/status", nil))

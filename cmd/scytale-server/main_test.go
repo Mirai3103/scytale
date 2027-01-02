@@ -94,11 +94,11 @@ func (stubSessions) Authenticate(context.Context, string) (identity.Session, err
 
 type stubOrganizations struct{}
 
-func (stubOrganizations) ListUserOrganizations(context.Context, string) ([]tenancy.Organization, error) {
+func (stubOrganizations) ListOrganizations(context.Context, authz.Principal) ([]tenancy.Organization, error) {
 	return []tenancy.Organization{}, nil
 }
 
-func (stubOrganizations) GetUserOrganization(context.Context, string, string) (tenancy.Organization, error) {
+func (stubOrganizations) GetOrganization(context.Context, authz.Principal, string) (tenancy.Organization, error) {
 	return tenancy.Organization{}, tenancy.ErrOrganizationNotFound
 }
 
@@ -342,7 +342,13 @@ func TestShutdownDrainsNewRequestsThenFinishesInflight(t *testing.T) {
 		<-releaseSlow
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	mux.Handle("/", httpapi.New(httpapi.Options{Logger: logger, Health: health, Instance: staticInstanceState(false), Sessions: stubSessions{}, Organizations: stubOrganizations{}}))
+	mux.Handle("/", httpapi.New(httpapi.Options{
+		Logger:        logger,
+		Health:        health,
+		Instance:      staticInstanceState(false),
+		Sessions:      stubSessions{},
+		Organizations: stubOrganizations{},
+	}))
 
 	listener := newLocalListener(t)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}

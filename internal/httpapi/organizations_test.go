@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Mirai3103/scytale/internal/audit"
+	"github.com/Mirai3103/scytale/internal/authz"
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/Mirai3103/scytale/internal/testaudit"
@@ -66,8 +67,8 @@ type organizationJSON struct {
 	Name string `json:"name"`
 }
 
-// decodeExactObject decodes a JSON object and fails when it carries fields
-// beyond id, slug and name.
+// decodeExactOrganization decodes a JSON object and fails when it carries
+// fields beyond id, slug and name.
 func decodeExactOrganization(t *testing.T, body []byte) organizationJSON {
 	t.Helper()
 	var raw map[string]json.RawMessage
@@ -105,7 +106,7 @@ func stripRequestID(t *testing.T, body []byte) string {
 	return string(out)
 }
 
-func TestListOrganizationsReturnsOnlyCallerMemberships(t *testing.T) {
+func TestListOrganizationsReturnsOnlyPrincipalMemberships(t *testing.T) {
 	f := newAuthFixture(t)
 	zeta := f.createOrganization(t, "Zeta Labs")
 	f.addMembership(t, zeta.ID, f.userID, tenancy.RoleMember)
@@ -128,7 +129,7 @@ func TestListOrganizationsReturnsOnlyCallerMemberships(t *testing.T) {
 		t.Fatalf("decode organizations: %v (%s)", err, rec.Body.String())
 	}
 	if len(organizations) != 2 {
-		t.Fatalf("organizations = %+v, want the caller's 2 Organizations", organizations)
+		t.Fatalf("organizations = %+v, want the Principal's 2 Organizations", organizations)
 	}
 	if organizations[0].Slug != "acme-corp" || organizations[1].Slug != "zeta-labs" {
 		t.Errorf("organization slugs = %q, %q, want acme-corp then zeta-labs (ordered by slug)", organizations[0].Slug, organizations[1].Slug)
@@ -222,6 +223,22 @@ func TestGetOrganizationHidesForeignAndMissingOrganizations(t *testing.T) {
 		t.Errorf("malformed ID problem echoes the submitted value: %s", malformedRec.Body.String())
 	}
 
+	for _, rawID := range []string{
+		strings.ToUpper(f.organizationID),
+		strings.ReplaceAll(f.organizationID, "-", ""),
+		"{" + f.organizationID + "}",
+		"urn:uuid:" + f.organizationID,
+	} {
+		rec := f.request(http.MethodGet, "/api/v1/organizations/"+rawID, "", map[string]string{"Cookie": cookie})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET non-canonical Organization ID %q status = %d, want 400 (%s)", rawID, rec.Code, rec.Body.String())
+		}
+		decodeProblemDocument(t, rec, httpapi.CodeBadRequest)
+		if strings.Contains(rec.Body.String(), rawID) {
+			t.Errorf("non-canonical ID problem echoes the submitted value: %s", rec.Body.String())
+		}
+	}
+
 	if after := len(testaudit.Rows(t, f.pool)); after != auditRowsBefore {
 		t.Errorf("audit rows = %d after Organization reads, want unchanged %d", after, auditRowsBefore)
 	}
@@ -298,4 +315,33 @@ func TestOrganizationOperationsRequireAuthenticationAndSupportHEAD(t *testing.T)
 			t.Fatalf("Bearer session token status = %d, want 401 (%s)", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+type unsupportedPrincipalOrganizations struct{}
+
+func (unsupportedPrincipalOrganizations) ListOrganizations(context.Context, authz.Principal) ([]tenancy.Organization, error) {
+	return nil, tenancy.ErrUnsupportedPrincipal
+}
+
+func (unsupportedPrincipalOrganizations) GetOrganization(context.Context, authz.Principal, string) (tenancy.Organization, error) {
+	return tenancy.Organization{}, tenancy.ErrUnsupportedPrincipal
+}
+
+func TestOrganizationReadsMapUnsupportedPrincipalToForbidden(t *testing.T) {
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Organizations = unsupportedPrincipalOrganizations{}
+	})
+	for _, path := range []string{
+		"/api/v1/organizations",
+		"/api/v1/organizations/" + uuid.NewString(),
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Cookie", "__Host-scytale_session=test-session")
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("GET %s status = %d, want 403 (%s)", path, rec.Code, rec.Body.String())
+		}
+		decodeProblemDocument(t, rec, httpapi.CodeForbidden)
+	}
 }

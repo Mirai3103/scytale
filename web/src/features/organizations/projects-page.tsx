@@ -4,7 +4,6 @@ import { PageLoading } from "@/components/page-loading";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { problemOf, requestIdOf } from "@/lib/problem";
 import { setLastOrganizationId } from "@/lib/storage";
-import { NotFoundPage } from "@/routes/not-found-page";
 import { useOrganization } from "./api";
 
 /**

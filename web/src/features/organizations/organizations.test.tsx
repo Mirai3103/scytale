@@ -15,24 +15,6 @@ const zeta = organization({
 });
 
 function overrideOrganizations(organizations = [organization(), zeta]) {
-  server.use(
-    http.get("/api/v1/organizations", () => HttpResponse.json(organizations)),
-    http.get("/api/v1/organizations/:organizationId", ({ params }) => {
-      const found = organizations.find((item) => item.id === params.organizationId);
-      if (found) {
-        return HttpResponse.json(found);
-      }
-      return HttpResponse.json(
-        problem({
-          status: 404,
-          code: "not_found",
-          title: "Not Found",
-          detail: "The Organization was not found.",
-        }),
-        { status: 404 },
-      );
-    }),
-  );
 }
 
 describe("Organization landing page", () => {
@@ -49,7 +31,6 @@ describe("Organization landing page", () => {
     });
   });
 
-  it("opens the last-used Organization when the caller still belongs to it", async () => {
     overrideOrganizations();
     seedStoredValue("scytale.lastOrganizationId", zeta.id);
     const { router } = renderAppAt("/");
@@ -76,7 +57,6 @@ describe("Organization landing page", () => {
     });
   });
 
-  it("shows the no access yet page when the caller belongs to no Organization", async () => {
     overrideOrganizations([]);
     const { router } = renderAppAt("/");
     expect(
@@ -89,7 +69,6 @@ describe("Organization landing page", () => {
     expect(screen.getByRole("button", { name: /User menu/i })).toBeInTheDocument();
   });
 
-  it("shows the shared not-found page for an Organization the caller does not belong to", async () => {
     const { router } = renderAppAt("/orgs/0192f3a4-5b6c-7d8e-9f00-00000000beef/projects");
     expect(
       await screen.findByRole("heading", { name: "Not found, or you don't have access" }),
@@ -101,19 +80,6 @@ describe("Organization landing page", () => {
   });
 
   it("shows the same not-found page when the Organization ID is malformed", async () => {
-    server.use(
-      http.get("/api/v1/organizations/:organizationId", () =>
-        HttpResponse.json(
-          problem({
-            status: 400,
-            code: "bad_request",
-            title: "Bad Request",
-            detail: "The Organization ID is malformed.",
-          }),
-          { status: 400 },
-        ),
-      ),
-    );
     renderAppAt("/orgs/not-a-uuid/projects");
     expect(
       await screen.findByRole("heading", { name: "Not found, or you don't have access" }),

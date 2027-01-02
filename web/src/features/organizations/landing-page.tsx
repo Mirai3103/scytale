@@ -7,9 +7,9 @@ import { useOrganizations } from "./api";
 import { NoAccessPage } from "./no-access-page";
 
 /**
- * `/` opens the last-used Organization when the caller still belongs to it,
- * then the first Organization (the server orders them by slug), then the
- * "no access yet" page.
+ * `/` opens the last-used Organization when the Principal still holds an
+ * Organization Membership in it, then the first Organization (the server
+ * orders them by slug), then the "no access yet" page.
  */
 export function LandingPage() {
   const organizations = useOrganizations();

@@ -8,12 +8,12 @@ import {
   type RouterHistory,
 } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
-import { AppShell } from "@/components/app-shell";
+import { NotFoundPage } from "@/components/not-found-page";
 import { PageLoading } from "@/components/page-loading";
 import { useCurrentUser } from "@/features/auth/api";
 import { AuthSync } from "@/features/auth/auth-sync";
 import { safeReturnPath } from "@/features/auth/return-path";
-import { NotFoundPage } from "@/routes/not-found-page";
+import { AppShell } from "@/routes/app-shell";
 import { RouteErrorBoundary } from "@/routes/route-error-boundary";
 
 // React.lazy is used instead of TanStack's lazyRouteComponent: the latter calls

@@ -23,11 +23,8 @@ func webAssets() fstest.MapFS {
 }
 
 func TestUISharesOriginWithAPIAndSetsSecurityHeaders(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-		Sessions: staticSessions{},
-		Logger:   discardLogger(),
-		Instance: staticInstanceState{},
-		UI:       webui.New(webAssets()),
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.UI = webui.New(webAssets())
 	})
 
 	index := httptest.NewRecorder()
@@ -65,11 +62,8 @@ func TestUISharesOriginWithAPIAndSetsSecurityHeaders(t *testing.T) {
 }
 
 func TestUnknownAPIPathStaysProblemAndIsNotSwallowedByUI(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-		Sessions: staticSessions{},
-		Logger:   discardLogger(),
-		Instance: staticInstanceState{},
-		UI:       webui.New(webAssets()),
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.UI = webui.New(webAssets())
 	})
 
 	rec := httptest.NewRecorder()
@@ -96,11 +90,8 @@ func TestUnknownAPIPathStaysProblemAndIsNotSwallowedByUI(t *testing.T) {
 }
 
 func TestAPIResponsesAlsoCarrySecurityHeaders(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-		Sessions: staticSessions{},
-		Logger:   discardLogger(),
-		Instance: staticInstanceState{},
-		UI:       webui.New(webAssets()),
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.UI = webui.New(webAssets())
 	})
 	rec := httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/instance/status", nil))
@@ -113,8 +104,27 @@ func TestAPIResponsesAlsoCarrySecurityHeaders(t *testing.T) {
 	assertSecurityHeaders(t, rec)
 }
 
+func TestNonCanonicalUIPathIsProblemNotIndexHTML(t *testing.T) {
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.UI = webui.New(webAssets())
+	})
+	for _, path := range []string{"/orgs//acme/projects", "/orgs/./projects", "/orgs/acme/../projects"} {
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404 (%s)", path, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/problem+json" {
+			t.Errorf("GET %s Content-Type = %q, want application/problem+json", path, got)
+		}
+		if strings.Contains(rec.Body.String(), `id="root"`) {
+			t.Errorf("GET %s served index.html: %q", path, rec.Body.String())
+		}
+	}
+}
+
 func TestWithoutUIUnknownPathIsProblemJSON(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := newTestAPI()
 	rec := httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusNotFound {

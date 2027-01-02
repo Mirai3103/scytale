@@ -94,9 +94,9 @@ export const getInstanceStatusOptions = (options?: Options<GetInstanceStatusData
 export const listOrganizationsQueryKey = (options?: Options<ListOrganizationsData>) => createQueryKey('listOrganizations', options);
 
 /**
- * List the Organizations where the caller holds a Membership
+ * List the Organizations where the Principal holds an Organization Membership
  *
- * Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.
+ * Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
  */
 export const listOrganizationsOptions = (options?: Options<ListOrganizationsData>) => queryOptions<ListOrganizationsResponse, ListOrganizationsError, ListOrganizationsResponse, ReturnType<typeof listOrganizationsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -114,7 +114,7 @@ export const listOrganizationsOptions = (options?: Options<ListOrganizationsData
 export const getOrganizationQueryKey = (options: Options<GetOrganizationData>) => createQueryKey('getOrganization', options);
 
 /**
- * Read one Organization where the caller holds a Membership
+ * Read one Organization where the Principal holds an Organization Membership
  */
 export const getOrganizationOptions = (options: Options<GetOrganizationData>) => queryOptions<GetOrganizationResponse, GetOrganizationError, GetOrganizationResponse, ReturnType<typeof getOrganizationQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {

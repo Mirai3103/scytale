@@ -13,11 +13,9 @@ import (
 )
 
 func TestGeneratedClientReadsInstanceStatus(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-		Sessions:               staticSessions{},
-		Logger:                 discardLogger(),
-		Instance:               staticInstanceState{initialized: true},
-		BootstrapTokenRequired: true,
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Instance = staticInstanceState{initialized: true}
+		opts.BootstrapTokenRequired = true
 	})
 	server := httptest.NewServer(api)
 	t.Cleanup(server.Close)

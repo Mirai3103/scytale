@@ -49,9 +49,9 @@ export const logout = <ThrowOnError extends boolean = false>(options?: Options<L
 export const getInstanceStatus = <ThrowOnError extends boolean = false>(options?: Options<GetInstanceStatusData, ThrowOnError>): RequestResult<GetInstanceStatusResponses, GetInstanceStatusErrors, ThrowOnError> => (options?.client ?? client).get<GetInstanceStatusResponses, GetInstanceStatusErrors, ThrowOnError>({ url: '/api/v1/instance/status', ...options });
 
 /**
- * List the Organizations where the caller holds a Membership
+ * List the Organizations where the Principal holds an Organization Membership
  *
- * Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.
+ * Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
  */
 export const listOrganizations = <ThrowOnError extends boolean = false>(options?: Options<ListOrganizationsData, ThrowOnError>): RequestResult<ListOrganizationsResponses, ListOrganizationsErrors, ThrowOnError> => (options?.client ?? client).get<ListOrganizationsResponses, ListOrganizationsErrors, ThrowOnError>({
     security: [{
@@ -64,7 +64,7 @@ export const listOrganizations = <ThrowOnError extends boolean = false>(options?
 });
 
 /**
- * Read one Organization where the caller holds a Membership
+ * Read one Organization where the Principal holds an Organization Membership
  */
 export const getOrganization = <ThrowOnError extends boolean = false>(options: Options<GetOrganizationData, ThrowOnError>): RequestResult<GetOrganizationResponses, GetOrganizationErrors, ThrowOnError> => (options.client ?? client).get<GetOrganizationResponses, GetOrganizationErrors, ThrowOnError>({
     security: [{

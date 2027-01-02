@@ -1,6 +1,7 @@
-import { Link, Navigate, Outlet, useLocation } from "@tanstack/react-router";
+import { Link, Navigate, Outlet, useLocation, useParams } from "@tanstack/react-router";
+import { cn } from "cn";
 import { Menu as MenuIcon, X as XIcon } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import type { UserBody } from "@/api/generated";
 import { PageError } from "@/components/page-error";
 import { PageLoading } from "@/components/page-loading";
@@ -12,30 +13,19 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { UserMenu } from "@/components/user-menu";
 import { useCurrentUser } from "@/features/auth/api";
+import { UserMenu } from "@/features/auth/user-menu";
 import { useOrganizations } from "@/features/organizations/api";
 import { OrganizationSwitcher } from "@/features/organizations/organization-switcher";
 import { isSessionExpired, requestIdOf } from "@/lib/problem";
-
-function organizationIdFromPath(pathname: string): string | undefined {
-  const match = /^\/orgs\/([^/]+)/.exec(pathname);
-  const segment = match?.[1];
-  if (segment === undefined) {
-    return undefined;
-  }
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return segment;
-  }
-}
 
 type SidebarContentProps = {
   user: UserBody;
   currentOrganizationId: string | undefined;
   projectsOrganizationId: string | undefined;
   onNavigate?: (() => void) | undefined;
+  className?: string | undefined;
+  headerAction?: ReactNode | undefined;
 };
 
 function SidebarContent({
@@ -43,20 +33,24 @@ function SidebarContent({
   currentOrganizationId,
   projectsOrganizationId,
   onNavigate,
+  className,
+  headerAction,
 }: SidebarContentProps) {
   return (
-    <div className="flex h-full flex-col gap-3 p-3">
-      <div className="flex items-center px-2 py-1">
+    <div className={cn("flex flex-col gap-3 p-3", className)}>
+      <div className="flex min-h-11 items-center justify-between gap-2 px-2">
         <Link
           to="/"
-          className="rounded-sm font-heading font-semibold tracking-wide outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          onClick={onNavigate}
+          className="flex min-h-11 items-center rounded-sm px-1 font-heading font-semibold tracking-wide outline-none focus-visible:ring-3 focus-visible:ring-ring/50 md:min-h-8"
         >
           Scytale
         </Link>
+        {headerAction}
       </div>
       <OrganizationSwitcher currentOrganizationId={currentOrganizationId} onNavigate={onNavigate} />
-      <nav aria-label="Primary" className="flex flex-1 flex-col gap-1">
-        {projectsOrganizationId ? (
+      {projectsOrganizationId ? (
+        <nav aria-label="Primary" className="flex flex-1 flex-col gap-1">
           <Link
             to="/orgs/$orgId/projects"
             params={{ orgId: projectsOrganizationId }}
@@ -66,8 +60,10 @@ function SidebarContent({
           >
             Projects
           </Link>
-        ) : null}
-      </nav>
+        </nav>
+      ) : (
+        <div className="flex-1" />
+      )}
       <div className="mt-auto border-t border-sidebar-border pt-2">
         <UserMenu user={user} />
       </div>
@@ -75,9 +71,14 @@ function SidebarContent({
   );
 }
 
-function SignedInShell({ user, pathname }: { user: UserBody; pathname: string }) {
+type SignedInShellProps = {
+  user: UserBody;
+  pathname: string;
+  currentOrganizationId: string | undefined;
+};
+
+function SignedInShell({ user, pathname, currentOrganizationId }: SignedInShellProps) {
   const organizations = useOrganizations();
-  const currentOrganizationId = organizationIdFromPath(pathname);
   const accessibleOrganization = organizations.data?.find(
     (organization) => organization.id === currentOrganizationId,
   );
@@ -96,6 +97,7 @@ function SignedInShell({ user, pathname }: { user: UserBody; pathname: string })
       </a>
       <aside className="hidden w-64 shrink-0 border-r border-sidebar-border bg-sidebar text-sidebar-foreground md:flex md:flex-col">
         <SidebarContent
+          className="h-full"
           user={user}
           currentOrganizationId={currentOrganizationId}
           projectsOrganizationId={accessibleOrganization?.id}
@@ -120,27 +122,30 @@ function SignedInShell({ user, pathname }: { user: UserBody; pathname: string })
             >
               <MenuIcon aria-hidden="true" />
             </DialogTrigger>
-            <DialogContent className="inset-y-0 top-0 right-auto bottom-0 left-0 h-full w-72 max-w-[85vw] translate-x-0 translate-y-0 gap-0 rounded-none p-0">
+            <DialogContent className="inset-y-0 top-0 right-auto bottom-0 left-0 flex h-full w-72 max-w-[85vw] translate-x-0 translate-y-0 flex-col gap-0 overflow-y-auto overscroll-contain rounded-none p-0">
               <DialogTitle className="sr-only">Navigation</DialogTitle>
               <SidebarContent
+                className="min-h-full"
                 user={user}
                 currentOrganizationId={currentOrganizationId}
                 projectsOrganizationId={accessibleOrganization?.id}
                 onNavigate={() => setMobileOpenAtPath(null)}
-              />
-              <DialogClose
-                render={
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="absolute top-2 right-2 size-11"
-                    aria-label="Close navigation"
-                  />
+                headerAction={
+                  <DialogClose
+                    render={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-11 shrink-0"
+                        aria-label="Close navigation"
+                      />
+                    }
+                  >
+                    <XIcon aria-hidden="true" />
+                  </DialogClose>
                 }
-              >
-                <XIcon aria-hidden="true" />
-              </DialogClose>
+              />
             </DialogContent>
           </Dialog>
           <span className="font-heading font-semibold tracking-wide">Scytale</span>
@@ -165,6 +170,8 @@ function SignedInShell({ user, pathname }: { user: UserBody; pathname: string })
 export function AppShell() {
   const currentUser = useCurrentUser();
   const location = useLocation();
+  const params = useParams({ strict: false });
+  const currentOrganizationId = typeof params.orgId === "string" ? params.orgId : undefined;
 
   if (currentUser.isPending) {
     return <PageLoading />;
@@ -185,5 +192,11 @@ export function AppShell() {
     );
   }
 
-  return <SignedInShell user={currentUser.data} pathname={location.pathname} />;
+  return (
+    <SignedInShell
+      user={currentUser.data}
+      pathname={location.pathname}
+      currentOrganizationId={currentOrganizationId}
+    />
+  );
 }

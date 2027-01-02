@@ -72,6 +72,7 @@ test("index.html has no inline script and hashed assets are cached indefinitely"
 test("switches between system, light and dark themes and remembers the choice", async ({
   page,
   scytaleServer,
+  user,
 }) => {
   await page.emulateMedia({ colorScheme: "dark" });
   await page.goto(`${scytaleServer.baseURL}/login`);
@@ -112,6 +113,19 @@ test("switches between system, light and dark themes and remembers the choice", 
   await systemButton.click();
   await expect(root).not.toHaveClass(/\bdark\b/);
   await expectAccessible(page);
+
+  await signIn(page, scytaleServer.baseURL, user);
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+  await page.getByRole("button", { name: /User menu/i }).click();
+  const menuThemeGroup = page.getByRole("group", { name: "Theme" });
+  await expect(menuThemeGroup).toBeVisible();
+  await menuThemeGroup.getByRole("button", { name: "Dark" }).click();
+  await expect(root).toHaveClass(/\bdark\b/);
+  expect(await page.evaluate(() => window.localStorage.getItem("scytale.theme"))).toBe("dark");
+  await menuThemeGroup.getByRole("button", { name: "Light" }).click();
+  await expect(root).not.toHaveClass(/\bdark\b/);
+  await expectAccessible(page);
+  await page.keyboard.press("Escape");
 });
 
 test("signs in from a deep link, returns to it, and signs out", async ({
@@ -424,6 +438,65 @@ test("shows the no access yet page for a User with no Organization", async ({
   expect(new URL(page.url()).pathname).toBe("/");
   await expect(page.getByRole("button", { name: /Organization switcher/i })).toHaveCount(0);
   await expect(page.getByRole("button", { name: /User menu/i })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Primary" })).toHaveCount(0);
+  await expectAccessible(page);
+});
+
+test("closes the phone drawer when the brand link is tapped on the no access page", async ({
+  page,
+  scytaleServer,
+  user,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await scytaleServer.removeMemberships(user.email);
+  await signIn(page, scytaleServer.baseURL, user);
+  await expect(page.getByRole("heading", { name: "No access yet", level: 1 })).toBeVisible();
+
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  const dialog = page.getByRole("dialog", { name: "Navigation" });
+  await expect(dialog).toBeVisible();
+  const brand = dialog.getByRole("link", { name: "Scytale" });
+  await expect
+    .poll(async () => (await brand.boundingBox())?.height ?? 0)
+    .toBeGreaterThanOrEqual(44);
+  await brand.click();
+  await expect(dialog).toBeHidden();
+  expect(new URL(page.url()).pathname).toBe("/");
+  await expect(page.getByRole("heading", { name: "No access yet", level: 1 })).toBeVisible();
+});
+
+test("switches Organizations from the phone navigation drawer", async ({
+  page,
+  scytaleServer,
+  user,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const zeta = await scytaleServer.createOrganization({
+    userEmail: user.email,
+    name: "Zeta Labs",
+    slug: "zeta-labs",
+  });
+  await signIn(page, scytaleServer.baseURL, user);
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  const dialog = page.getByRole("dialog", { name: "Navigation" });
+  await expect(dialog).toBeVisible();
+  const switcher = dialog.getByRole("button", { name: /Organization switcher/i });
+  await expect(switcher).toContainText("Acme Corp");
+  await switcher.click();
+  const menu = page.getByRole("menu");
+  await expect(menu).toBeVisible();
+  await menu.getByRole("menuitemradio", { name: /Zeta Labs/ }).click();
+
+  await expect(page).toHaveURL(`${scytaleServer.baseURL}/orgs/${zeta.id}/projects`);
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+  await page.getByRole("button", { name: "Open navigation" }).click();
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /Organization switcher/i })).toContainText(
+    "Zeta Labs",
+  );
   await expectAccessible(page);
 });
 
@@ -471,10 +544,28 @@ test("works on a phone viewport with a keyboard and touch navigation drawer", as
   expect(new URL(page.url()).pathname).toMatch(/^\/orgs\/[0-9a-f-]+\/projects$/);
   expect(await noOverflow()).toBe(true);
 
-  // The User menu in the drawer holds theme and sign out.
+  // Tapping the brand link in the drawer closes it even when the landing
+  // page bounces back to the same Projects URL.
   await openButton.click();
   await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: /User menu/i }).click();
+  await dialog.getByRole("link", { name: "Scytale" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+
+  // On a short viewport the drawer scrolls so the User menu stays reachable,
+  // and every theme target is at least 44px tall on a phone.
+  await page.setViewportSize({ width: 390, height: 180 });
+  await openButton.click();
+  await expect(dialog).toBeVisible();
+  const scrollInfo = await dialog.evaluate((element) => ({
+    scrollHeight: element.scrollHeight,
+    clientHeight: element.clientHeight,
+  }));
+  expect(scrollInfo.scrollHeight).toBeGreaterThan(scrollInfo.clientHeight);
+  const userMenuButton = dialog.getByRole("button", { name: /User menu/i });
+  await userMenuButton.scrollIntoViewIfNeeded();
+  await expect(userMenuButton).toBeVisible();
+  await userMenuButton.click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
   await expect(page.getByRole("group", { name: "Theme" })).toBeVisible();
   await page.keyboard.press("Escape");

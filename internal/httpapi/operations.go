@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/authz"
 	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/redact"
 	"github.com/Mirai3103/scytale/internal/tenancy"
@@ -38,12 +39,12 @@ const (
 )
 
 // Organizations is the Organization read surface the HTTP API needs from
-// tenancy. ListUserOrganizations returns only Organizations where the User
-// holds a Membership; GetUserOrganization returns ErrOrganizationNotFound for
-// a missing or foreign Organization.
+// tenancy. ListOrganizations returns only Organizations where the Principal
+// holds an Organization Membership; GetOrganization returns
+// ErrOrganizationNotFound for a missing or foreign Organization.
 type Organizations interface {
-	ListUserOrganizations(ctx context.Context, userID string) ([]tenancy.Organization, error)
-	GetUserOrganization(ctx context.Context, userID, organizationID string) (tenancy.Organization, error)
+	ListOrganizations(ctx context.Context, principal authz.Principal) ([]tenancy.Organization, error)
+	GetOrganization(ctx context.Context, principal authz.Principal, organizationID string) (tenancy.Organization, error)
 }
 
 // Sessions is the authentication surface the HTTP API needs from identity.
@@ -543,23 +544,31 @@ type getOrganizationOutput struct {
 	Body organizationBody
 }
 
+// principalFromSession builds the Principal for an authenticated web User
+// Session. Machine Identity principals arrive with their own authentication in
+// milestone 3.
+func principalFromSession(session identity.Session) authz.Principal {
+	return authz.Principal{Kind: authz.KindUser, ID: session.User.ID}
+}
+
 // registerOrganizations registers the Organization reads. Both return only
-// Organizations where the signed-in User holds a Membership; list results are
-// ordered by slug and are complete, not paginated. Reads are not audited.
+// Organizations where the Principal holds an Organization Membership; list
+// results are ordered by slug and are complete, not paginated. Reads are not
+// audited.
 func registerOrganizations(api *API, organizations Organizations) {
 	Register[struct{}, listOrganizationsOutput](api, AuthPrincipal, huma.Operation{
 		OperationID: "listOrganizations",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/organizations",
-		Summary:     "List the Organizations where the caller holds a Membership",
-		Description: "Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.",
+		Summary:     "List the Organizations where the Principal holds an Organization Membership",
+		Description: "Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.",
 		Tags:        []string{"organizations"},
 	}, func(ctx context.Context, _ *struct{}) (*listOrganizationsOutput, error) {
 		session, ok := sessionFromContext(ctx)
 		if !ok {
 			return nil, identity.ErrSessionInvalid
 		}
-		listed, err := organizations.ListUserOrganizations(ctx, session.User.ID)
+		listed, err := organizations.ListOrganizations(ctx, principalFromSession(session))
 		if err != nil {
 			return nil, err
 		}
@@ -574,14 +583,14 @@ func registerOrganizations(api *API, organizations Organizations) {
 		OperationID: "getOrganization",
 		Method:      http.MethodGet,
 		Path:        "/api/v1/organizations/{organization_id}",
-		Summary:     "Read one Organization where the caller holds a Membership",
+		Summary:     "Read one Organization where the Principal holds an Organization Membership",
 		Tags:        []string{"organizations"},
 	}, func(ctx context.Context, in *getOrganizationInput) (*getOrganizationOutput, error) {
 		session, ok := sessionFromContext(ctx)
 		if !ok {
 			return nil, identity.ErrSessionInvalid
 		}
-		organization, err := organizations.GetUserOrganization(ctx, session.User.ID, in.OrganizationID)
+		organization, err := organizations.GetOrganization(ctx, principalFromSession(session), in.OrganizationID)
 		if err != nil {
 			return nil, err
 		}

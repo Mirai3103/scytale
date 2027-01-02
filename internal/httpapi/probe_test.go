@@ -61,11 +61,9 @@ func newProbeAPI(t *testing.T, logs *bytes.Buffer) *httpapi.API {
 	if logs != nil {
 		logger = logging.New(logs, slog.LevelInfo)
 	}
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-		Sessions:               staticSessions{},
-		Logger:                 logger,
-		Instance:               staticInstanceState{},
-		BootstrapTokenRequired: true,
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logger
+		opts.BootstrapTokenRequired = true
 	})
 	registerProbe(t, api)
 	return api
@@ -98,7 +96,7 @@ func TestUnknownRoutesAndMethodsReturnRFC9457Problems(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+			api := newTestAPI()
 			registerTemplatedProbe(t, api)
 			rec := httptest.NewRecorder()
 			api.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
@@ -418,7 +416,7 @@ func expectedSecurity(mode httpapi.AuthMode) []map[string][]string {
 }
 
 func TestEveryOperationDeclaresAuthenticationMode(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := newTestAPI()
 	if err := api.ValidateAuthModes(); err != nil {
 		t.Fatalf("ValidateAuthModes() error = %v", err)
 	}
@@ -449,7 +447,7 @@ func TestEveryOperationDeclaresAuthenticationMode(t *testing.T) {
 }
 
 func TestProtectedOperationsDocumentTheirSecurityRequirements(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := newTestAPI()
 	noContent := func(context.Context, *struct{}) (*probeOutput, error) {
 		return &probeOutput{}, nil
 	}
@@ -481,7 +479,7 @@ func TestProtectedOperationsDocumentTheirSecurityRequirements(t *testing.T) {
 }
 
 func TestRegisterRejectsMissingOrInvalidAuthMode(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := newTestAPI()
 	handler := func(context.Context, *struct{}) (*probeOutput, error) { return &probeOutput{}, nil }
 	for _, mode := range []httpapi.AuthMode{"", "everyone"} {
 		func() {
@@ -707,8 +705,8 @@ func TestParameterizedAndLiteralRoutesResolveLikeServeMux(t *testing.T) {
 	for _, order := range []string{"literal registered first", "parameterized registered first"} {
 		t.Run(order, func(t *testing.T) {
 			var logs bytes.Buffer
-			api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-				Sessions: staticSessions{}, Logger: logging.New(&logs, slog.LevelInfo), Instance: staticInstanceState{},
+			api := newTestAPI(func(opts *httpapi.Options) {
+				opts.Logger = logging.New(&logs, slog.LevelInfo)
 			})
 			if order == "literal registered first" {
 				registerLiteral(api, httpapi.AuthPublic, "literalProbe")
@@ -758,8 +756,8 @@ func TestParameterizedAndLiteralRoutesResolveLikeServeMux(t *testing.T) {
 
 	t.Run("method-specific literal does not shadow a parameterized route for another method", func(t *testing.T) {
 		var logs bytes.Buffer
-		api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
-			Sessions: staticSessions{}, Logger: logging.New(&logs, slog.LevelInfo), Instance: staticInstanceState{},
+		api := newTestAPI(func(opts *httpapi.Options) {
+			opts.Logger = logging.New(&logs, slog.LevelInfo)
 		})
 		httpapi.Register[struct{}, probeOutput](api, httpapi.AuthPublic, huma.Operation{
 			OperationID: "literalPostProbe", Method: http.MethodPost, Path: literalPath,
@@ -777,6 +775,85 @@ func TestParameterizedAndLiteralRoutesResolveLikeServeMux(t *testing.T) {
 			t.Errorf("logs = %s, want the GET route pattern %q", logs.String(), paramPath)
 		}
 	})
+}
+
+func TestNonCanonicalPathsAreNeverAuthenticatedOrMethodMatched(t *testing.T) {
+	var logs bytes.Buffer
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logging.New(&logs, slog.LevelInfo)
+	})
+	registerTemplatedProbe(t, api)
+
+	for _, path := range []string{
+		"/api/v1/organizations/..",
+		"/api/v1/organizations/.",
+		"/api/v1/probe/..",
+		"/api/v1/probe/.",
+	} {
+		for _, tc := range []struct {
+			name          string
+			method        string
+			authenticated bool
+		}{
+			{"anonymous GET", http.MethodGet, false},
+			{"authenticated GET", http.MethodGet, true},
+			{"anonymous POST", http.MethodPost, false},
+			{"authenticated POST", http.MethodPost, true},
+		} {
+			t.Run(path+" "+tc.name, func(t *testing.T) {
+				logs.Reset()
+				req := httptest.NewRequest(tc.method, path, nil)
+				if tc.authenticated {
+					req.Header.Set("Cookie", "__Host-scytale_session=test-session")
+				}
+				rec := httptest.NewRecorder()
+				api.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusNotFound {
+					t.Fatalf("status = %d, want 404 problem fallback (%s)", rec.Code, rec.Body.String())
+				}
+				if allow := rec.Header().Get("Allow"); allow != "" {
+					t.Errorf("Allow = %q, want no Allow header on a non-canonical path", allow)
+				}
+				if location := rec.Header().Get("Location"); location != "" {
+					t.Errorf("Location = %q, want no redirect", location)
+				}
+				decodeProblemDocument(t, rec, httpapi.CodeNotFound)
+				output := logs.String()
+				if strings.Contains(output, `"route":"/api/v1/probe/{probe_id}"`) || strings.Contains(output, `"route":"/api/v1/organizations/{organization_id}"`) {
+					t.Errorf("logs = %s, want no parameterized route label for a non-canonical path", output)
+				}
+				if !strings.Contains(output, `"route":"unmatched"`) {
+					t.Errorf("logs = %s, want route label unmatched", output)
+				}
+			})
+		}
+	}
+}
+
+func TestAllowHeaderListsEachMethodOnceAcrossOverlappingRoutes(t *testing.T) {
+	var logs bytes.Buffer
+	api := newTestAPI(func(opts *httpapi.Options) {
+		opts.Logger = logging.New(&logs, slog.LevelInfo)
+	})
+	httpapi.Register[struct{}, probeOutput](api, httpapi.AuthPublic, huma.Operation{
+		OperationID: "literalAllowProbe",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/probe/current",
+	}, func(context.Context, *struct{}) (*probeOutput, error) {
+		return &probeOutput{Body: probeResult{OK: true}}, nil
+	})
+	registerTemplatedProbe(t, api)
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/probe/current", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405 (%s)", rec.Code, rec.Body.String())
+	}
+	if allow := rec.Header().Get("Allow"); allow != "GET" {
+		t.Errorf("Allow = %q, want a single GET for overlapping literal and parameterized routes", allow)
+	}
+	decodeProblemDocument(t, rec, httpapi.CodeMethodNotAllowed)
 }
 
 func operationAt(t *testing.T, item *huma.PathItem, method string) *huma.Operation {

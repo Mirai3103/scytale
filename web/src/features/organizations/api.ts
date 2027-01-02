@@ -12,7 +12,7 @@ export function useOrganizations() {
   });
 }
 
-/** One Organization, only when the signed-in User holds a Membership in it. */
+/** One Organization, only when the Principal holds an Organization Membership in it. */
 export function useOrganization(organizationId: string) {
   return useQuery({
     ...getOrganizationOptions({ path: { organization_id: organizationId } }),

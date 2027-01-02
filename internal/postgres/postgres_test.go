@@ -451,6 +451,26 @@ func TestMigrateWithHookRunsAfterMigrationsUnderLockAndFailsRun(t *testing.T) {
 	}
 }
 
+func TestOrganizationMembershipsHasUserLookupIndex(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.EmptyURL(t))
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+	var indexdef string
+	if err := pool.QueryRow(ctx, `
+		SELECT indexdef
+		FROM pg_indexes
+		WHERE schemaname = 'public'
+		  AND tablename = 'organization_memberships'
+		  AND indexname = 'organization_memberships_user_id_idx'`).Scan(&indexdef); err != nil {
+		t.Fatalf("read organization_memberships_user_id_idx: %v", err)
+	}
+	if !strings.Contains(indexdef, "(user_id, organization_id)") {
+		t.Errorf("index definition = %q, want (user_id, organization_id)", indexdef)
+	}
+}
+
 func TestEmbeddedMigrationsAreForwardOnly(t *testing.T) {
 	names, err := fs.Glob(migrations.FS, "*.sql")
 	if err != nil {

@@ -17,9 +17,9 @@ type OrganizationSwitcherProps = {
 };
 
 /**
- * Lists only the Organizations where the caller holds a Membership. Choosing
- * one goes to its Projects page and remembers it as the last-used
- * Organization.
+ * Lists only the Organizations where the Principal holds an Organization
+ * Membership. Choosing one goes to its Projects page and remembers it as the
+ * last-used Organization.
  */
 export function OrganizationSwitcher({
   currentOrganizationId,
