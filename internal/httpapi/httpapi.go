@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
@@ -147,16 +148,16 @@ func New(opts Options) *API {
 	}
 	protection := http.NewCrossOriginProtection()
 	if opts.PublicURL != nil {
-		origin, err := canonicalOriginFromURL(opts.PublicURL)
-		if err != nil {
+		publicURL := *opts.PublicURL
+		if err := config.CanonicalizeURL(&publicURL); err != nil {
 			panic("httpapi: invalid PublicURL origin")
 		}
-		if err := protection.AddTrustedOrigin(origin); err != nil {
+		if err := protection.AddTrustedOrigin(publicURL.Scheme + "://" + publicURL.Host); err != nil {
 			panic("httpapi: invalid PublicURL origin")
 		}
 	}
 	for _, rawOrigin := range opts.TrustedOrigins {
-		origin, err := parseCanonicalOrigin(rawOrigin)
+		origin, err := config.CanonicalOrigin(rawOrigin)
 		if err != nil {
 			panic("httpapi: invalid trusted origin")
 		}
@@ -244,40 +245,6 @@ func (a *API) withCrossOriginProtection(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-// canonicalOriginFromURL returns the lowercase scheme://host origin with an
-// explicit default port removed. IPv6 hosts keep their brackets.
-func canonicalOriginFromURL(u *url.URL) (string, error) {
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", errors.New("origin scheme must be http or https")
-	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return "", errors.New("origin host is required")
-	}
-	port := u.Port()
-	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
-		port = ""
-	}
-	switch {
-	case port != "":
-		host = net.JoinHostPort(host, port)
-	case strings.Contains(host, ":"):
-		host = "[" + host + "]"
-	}
-	return scheme + "://" + host, nil
-}
-
-// parseCanonicalOrigin validates that raw is an origin and canonicalizes it
-// the same way browsers write the Origin header.
-func parseCanonicalOrigin(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return "", errors.New("not an origin")
-	}
-	return canonicalOriginFromURL(u)
 }
 
 // operationFor returns the registered operation matching method and path.

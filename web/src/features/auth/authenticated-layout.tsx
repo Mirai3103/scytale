@@ -14,25 +14,31 @@ function SignOutButton() {
   const queryClient = useQueryClient();
   const router = useRouter();
 
+  async function finishSignOut() {
+    queryClient.clear();
+    broadcastLogout();
+    await router.navigate({ to: "/login", search: {}, replace: true });
+  }
+
   async function signOut() {
+    let sessionEnded = false;
     try {
       await mutation.mutateAsync({});
-      queryClient.clear();
-      broadcastLogout();
-      await router.navigate({ to: "/login", search: {}, replace: true });
+      sessionEnded = true;
     } catch (error) {
       if (isSessionExpired(error)) {
-        queryClient.clear();
-        broadcastLogout();
-        await router.navigate({ to: "/login", search: {}, replace: true });
-        return;
+        sessionEnded = true;
+      } else {
+        const problem = problemOf(error);
+        showToast({
+          title: "Sign out failed",
+          message: problem?.detail ?? "Check your connection and try again.",
+          ...(problem ? { requestId: problem.request_id } : {}),
+        });
       }
-      const problem = problemOf(error);
-      showToast({
-        title: "Sign out failed",
-        message: problem?.detail ?? "Check your connection and try again.",
-        ...(problem ? { requestId: problem.request_id } : {}),
-      });
+    }
+    if (sessionEnded) {
+      await finishSignOut();
     }
   }
 

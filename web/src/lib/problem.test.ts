@@ -17,6 +17,13 @@ describe("problemOf", () => {
     expect(problemOf(withoutErrors)).toBeUndefined();
     expect(problemOf({ ...valid, errors: "not-an-array" })).toBeUndefined();
     expect(problemOf({ ...valid, errors: undefined })).toBeUndefined();
+    expect(problemOf({ ...valid, errors: [null] })).toBeUndefined();
+    expect(problemOf({ ...valid, errors: [[]] })).toBeUndefined();
+    expect(problemOf({ ...valid, errors: [{ location: "body.email" }] })).toBeUndefined();
+    expect(problemOf({ ...valid, errors: [{ location: 1, message: "bad" }] })).toBeUndefined();
+    expect(
+      problemOf({ ...valid, errors: [{ location: "body.email", message: 2 }] }),
+    ).toBeUndefined();
   });
 });
 

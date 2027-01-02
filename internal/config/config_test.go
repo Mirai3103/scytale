@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -696,8 +697,10 @@ func TestParsePublicURLRules(t *testing.T) {
 		{"ftp scheme", "ftp://scytale.example.com", "", true},
 		{"relative", "/relative", "", true},
 		{"with query", "https://scytale.example.com?x=1", "", true},
+		{"with empty query", "https://scytale.example.com?", "", true},
 		{"with userinfo", "https://user:pass@scytale.example.com", "", true},
 		{"https empty hostname", "https://:443", "", true},
+		{"with IPv6 zone", "https://[fe80::1%25eth0]", "", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -792,7 +795,7 @@ func TestParseValidValues(t *testing.T) {
 func TestParseNormalizesPublicURLAndTrustedOrigins(t *testing.T) {
 	cfg, warnings, err := parse(t, baseEnv(
 		"SCYTALE_PUBLIC_URL=HTTPS://Scytale.Example.Com:443",
-		"SCYTALE_TRUSTED_ORIGINS=HTTPS://App.Example.Com:443, HTTP://Localhost:80, http://LOCALHOST:5173, http://[::1]:80, https://[2001:DB8::1]:443",
+		"SCYTALE_TRUSTED_ORIGINS=HTTPS://App.Example.Com:443, HTTP://Localhost:80, http://LOCALHOST:5173, http://[::1]:80, https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:443",
 	))
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
@@ -815,6 +818,14 @@ func TestParseNormalizesPublicURLAndTrustedOrigins(t *testing.T) {
 	if got, want := cfg.PublicURL.String(), "https://scytale.example.com:8443"; got != want {
 		t.Errorf("PublicURL with non-default port = %q, want %q", got, want)
 	}
+
+	cfg, _, err = parse(t, baseEnv("SCYTALE_PUBLIC_URL=HTTPS://[2001:0DB8:0000:0000:0000:0000:0000:0001]:443"))
+	if err != nil {
+		t.Fatalf("Parse() with uncompressed IPv6 PublicURL error = %v", err)
+	}
+	if got, want := cfg.PublicURL.String(), "https://[2001:db8::1]"; got != want {
+		t.Errorf("IPv6 PublicURL = %q, want %q", got, want)
+	}
 }
 
 func TestParseRejectsInvalidTrustedOrigins(t *testing.T) {
@@ -824,7 +835,9 @@ func TestParseRejectsInvalidTrustedOrigins(t *testing.T) {
 		"ftp://example.com",
 		"https://user@example.com",
 		"https://example.com?x=1",
+		"https://example.com?",
 		"https://example.com#fragment",
+		"https://[fe80::1%25eth0]",
 	} {
 		t.Run(origin, func(t *testing.T) {
 			_, _, err := parse(t, baseEnv("SCYTALE_TRUSTED_ORIGINS="+origin))
@@ -838,6 +851,42 @@ func TestParseRejectsInvalidTrustedOrigins(t *testing.T) {
 				t.Errorf("error %q leaks the invalid origin value", err)
 			}
 		})
+	}
+}
+
+func TestCanonicalOriginIsAcceptedByCrossOriginProtection(t *testing.T) {
+	origins := map[string]string{
+		"HTTPS://Scytale.Example.Com:443":                       "https://scytale.example.com",
+		"http://LOCALHOST:80":                                   "http://localhost",
+		"https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:443": "https://[2001:db8::1]",
+		"http://[::1]:80":                                       "http://[::1]",
+	}
+	for raw, want := range origins {
+		t.Run(raw, func(t *testing.T) {
+			origin, err := config.CanonicalOrigin(raw)
+			if err != nil {
+				t.Fatalf("CanonicalOrigin(%q) error = %v", raw, err)
+			}
+			if origin != want {
+				t.Errorf("CanonicalOrigin(%q) = %q, want %q", raw, origin, want)
+			}
+			protection := http.NewCrossOriginProtection()
+			if err := protection.AddTrustedOrigin(origin); err != nil {
+				t.Errorf("AddTrustedOrigin(%q) error = %v", origin, err)
+			}
+		})
+	}
+
+	for _, raw := range []string{
+		"https://[fe80::1%25eth0]",
+		"https://example.com?",
+		"https://example.com?x=1",
+		"https://example.com/path",
+		"https://user@example.com",
+	} {
+		if origin, err := config.CanonicalOrigin(raw); err == nil {
+			t.Errorf("CanonicalOrigin(%q) = %q, want an invalid origin error", raw, origin)
+		}
 	}
 }
 

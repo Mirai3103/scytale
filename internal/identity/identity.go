@@ -35,7 +35,8 @@ type Options struct {
 	// WebSessionIdleTTL and WebSessionMaxTTL bound a web User Session. Zero
 	// uses the spec defaults (7 idle days and 30 days in total). The service
 	// refreshes last_seen_at at most every 5 minutes and at most half the idle
-	// TTL, and clamps a sub-second max TTL to one second.
+	// TTL, clamps a sub-second max TTL to one second, and caps the cookie
+	// Max-Age at math.MaxInt32 seconds.
 	WebSessionIdleTTL time.Duration
 	WebSessionMaxTTL  time.Duration
 }

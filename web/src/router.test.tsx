@@ -72,6 +72,19 @@ describe("app routing", () => {
     ).toBeInTheDocument();
   });
 
+  it("redirects a signed-in User from /login with return-path query and hash intact", async () => {
+    const target = "/orgs/abc/projects?tab=members#list";
+    const { router } = renderAt(`/login?redirect=${encodeURIComponent(target)}`);
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/orgs/abc/projects");
+    });
+    expect(router.state.location.search).toEqual({ tab: "members" });
+    expect(router.state.location.hash).toBe("list");
+    expect(
+      await screen.findByRole("heading", { name: "Not found, or you don't have access" }),
+    ).toBeInTheDocument();
+  });
+
   it("redirects a signed-in User on /login to / when the return path is missing or external", async () => {
     const missing = renderAt("/login");
     await waitFor(() => {

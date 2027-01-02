@@ -36,7 +36,7 @@ const (
 	ActorMachineIdentity ActorKind = "machine_identity"
 	// ActorServerOperator is a person running a host command.
 	ActorServerOperator ActorKind = "server_operator"
-	// ActorSystem is Scytale acting on its own, such as the partition timer.
+	// ActorSystem is Scytale acting on its own, such as partition maintenance.
 	ActorSystem ActorKind = "system"
 	// ActorUnauthenticated is a caller with no authenticated identity, such as
 	// web setup or a failed login.

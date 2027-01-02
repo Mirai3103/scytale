@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -564,6 +565,28 @@ func TestSessionRefreshIntervalIsCappedForShortIdleTTL(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLoginCapsMaxAgeForHugeMaxTTL(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	clock := newClock()
+	hugeTTL := 200 * 365 * 24 * time.Hour
+	service, _ := newSessionService(t, pool, clock, sessionIdleTTL, hugeTTL)
+	bootstrapTestUser(t, ctx, service, "ada@example.com", "the real bootstrap password")
+	result, err := service.Login(ctx, identity.LoginInput{
+		Email:    "ada@example.com",
+		Password: redact.New("the real bootstrap password"),
+	})
+	if err != nil {
+		t.Fatalf("Login() error = %v", err)
+	}
+	if result.MaxAge != math.MaxInt32 {
+		t.Errorf("MaxAge = %d, want math.MaxInt32 = %d", result.MaxAge, math.MaxInt32)
+	}
+	if !result.ExpiresAt.Equal(clock.Now().Add(hugeTTL)) {
+		t.Errorf("ExpiresAt = %v, want %v", result.ExpiresAt, clock.Now().Add(hugeTTL))
 	}
 }
 

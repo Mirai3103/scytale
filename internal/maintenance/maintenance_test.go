@@ -1,19 +1,41 @@
-package maintenance
+package maintenance_test
 
 import (
 	"bytes"
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/maintenance"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func openPoolAt(t *testing.T, databaseURL string) *pgxpool.Pool {
 	t.Helper()
@@ -32,12 +54,64 @@ func openPool(t *testing.T) *pgxpool.Pool {
 	return openPoolAt(t, testdb.URL(t))
 }
 
+func withPoolMaxConns(t *testing.T, databaseURL string, maxConns int) string {
+	t.Helper()
+	parsed, err := url.Parse(databaseURL)
+	if err != nil {
+		t.Fatalf("parse test database URL: %v", err)
+	}
+	query := parsed.Query()
+	query.Set("pool_max_conns", strconv.Itoa(maxConns))
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+func unreachablePool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig("postgres://scytale:postgres@127.0.0.1:5432/scytale?sslmode=disable")
+	if err != nil {
+		t.Fatalf("parse unreachable pool configuration: %v", err)
+	}
+	cfg.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("dial refused by test")
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("create unreachable pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
 func recordMax(max *atomic.Int32, current int32) {
 	for {
 		previous := max.Load()
 		if current <= previous || max.CompareAndSwap(previous, current) {
 			return
 		}
+	}
+}
+
+func waitFor(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if condition() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func stopRunner(t *testing.T, runner *maintenance.Runner) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runner.Stop(ctx); err != nil {
+		t.Errorf("Stop() error = %v", err)
 	}
 }
 
@@ -49,7 +123,7 @@ func TestConcurrentReplicasSerializeUnderTheMaintenanceAdvisoryLock(t *testing.T
 	entered := make(chan int32, 2)
 	release := make(chan struct{})
 	var active, maxActive atomic.Int32
-	task := Task{Name: "blocking", Run: func(ctx context.Context) error {
+	task := maintenance.Task{Name: "blocking", Run: func(ctx context.Context) error {
 		current := active.Add(1)
 		recordMax(&maxActive, current)
 		defer active.Add(-1)
@@ -61,8 +135,8 @@ func TestConcurrentReplicasSerializeUnderTheMaintenanceAdvisoryLock(t *testing.T
 			return ctx.Err()
 		}
 	}}
-	replicaA := New(Options{Pool: poolA, Tasks: []Task{task}})
-	replicaB := New(Options{Pool: poolB, Tasks: []Task{task}})
+	replicaA := maintenance.New(maintenance.Options{Pool: poolA, Tasks: []maintenance.Task{task}})
+	replicaB := maintenance.New(maintenance.Options{Pool: poolB, Tasks: []maintenance.Task{task}})
 
 	errs := make(chan error, 2)
 	go func() { errs <- replicaA.RunOnce(ctx) }()
@@ -102,14 +176,14 @@ func TestConcurrentReplicasSerializeUnderTheMaintenanceAdvisoryLock(t *testing.T
 func TestRunOnceLogsEachTaskFailureAndStillRunsLaterTasks(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t)
-	var logs bytes.Buffer
+	logs := &safeBuffer{}
 	firstErr := errors.New("audit failed")
 	thirdErr := errors.New("later failed")
 	var secondRuns atomic.Int32
-	runner := New(Options{
+	runner := maintenance.New(maintenance.Options{
 		Pool:   pool,
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
-		Tasks: []Task{
+		Logger: slog.New(slog.NewJSONHandler(logs, nil)),
+		Tasks: []maintenance.Task{
 			{Name: "audit", Run: func(context.Context) error { return firstErr }},
 			{Name: "sessions", Run: func(context.Context) error {
 				secondRuns.Add(1)
@@ -140,29 +214,60 @@ func TestRunOnceLogsEachTaskFailureAndStillRunsLaterTasks(t *testing.T) {
 	if strings.Contains(text, `"task":"sessions"`) {
 		t.Errorf("logs = %s, want no failure for the successful task", text)
 	}
+}
 
-	// runTick suppresses the generic tick log when every failure was already
-	// logged with its task name.
-	logs.Reset()
-	runner.runTick(ctx)
-	text = logs.String()
-	if strings.Contains(text, "maintenance tick failed") {
-		t.Errorf("runTick logs = %s, want no duplicate generic tick failure", text)
+func TestRunnerTimerLogsTaskFailuresWithoutGenericTickFailure(t *testing.T) {
+	pool := openPool(t)
+	logs := &safeBuffer{}
+	runner := maintenance.New(maintenance.Options{
+		Pool:     pool,
+		Logger:   slog.New(slog.NewJSONHandler(logs, nil)),
+		Interval: 5 * time.Millisecond,
+		Tasks: []maintenance.Task{
+			{Name: "failing", Run: func(context.Context) error { return errors.New("task failed") }},
+		},
+	})
+	runner.Start()
+	defer stopRunner(t, runner)
+
+	waitFor(t, "two logged task failures", func() bool {
+		return strings.Count(logs.String(), `"msg":"maintenance task failed"`) >= 2
+	})
+	if text := logs.String(); strings.Contains(text, "maintenance tick failed") {
+		t.Errorf("logs = %s, want no generic tick failure when only task errors occurred", text)
 	}
-	if got := strings.Count(text, `"msg":"maintenance task failed"`); got != 2 {
-		t.Errorf("task failure log lines = %d, want 2 (%s)", got, text)
+}
+
+func TestRunnerTimerLogsNonTaskFailures(t *testing.T) {
+	logs := &safeBuffer{}
+	runner := maintenance.New(maintenance.Options{
+		Pool:     unreachablePool(t),
+		Logger:   slog.New(slog.NewJSONHandler(logs, nil)),
+		Interval: 5 * time.Millisecond,
+		Tasks: []maintenance.Task{
+			{Name: "never-runs", Run: func(context.Context) error { return nil }},
+		},
+	})
+	runner.Start()
+	defer stopRunner(t, runner)
+
+	waitFor(t, "generic maintenance tick failure log", func() bool {
+		return strings.Contains(logs.String(), "maintenance tick failed")
+	})
+	if text := logs.String(); !strings.Contains(text, "connect for maintenance lock") {
+		t.Errorf("logs = %s, want the non-task connection error", text)
 	}
 }
 
 func TestRunOnceBoundsEachTaskWithItsTimeout(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t)
-	var logs bytes.Buffer
-	runner := New(Options{
+	logs := &safeBuffer{}
+	runner := maintenance.New(maintenance.Options{
 		Pool:        pool,
-		Logger:      slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger:      slog.New(slog.NewJSONHandler(logs, nil)),
 		TaskTimeout: 20 * time.Millisecond,
-		Tasks: []Task{{Name: "slow", Run: func(ctx context.Context) error {
+		Tasks: []maintenance.Task{{Name: "slow", Run: func(ctx context.Context) error {
 			<-ctx.Done()
 			return ctx.Err()
 		}}},
@@ -180,16 +285,44 @@ func TestRunOnceBoundsEachTaskWithItsTimeout(t *testing.T) {
 	}
 }
 
+func TestRunOnceDoesNotNeedPoolConnectionsForTheLock(t *testing.T) {
+	databaseURL := withPoolMaxConns(t, testdb.URL(t), 1)
+	pool := openPoolAt(t, databaseURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var ran atomic.Bool
+	runner := maintenance.New(maintenance.Options{
+		Pool: pool,
+		Tasks: []maintenance.Task{{Name: "pool-query", Run: func(ctx context.Context) error {
+			var one int
+			if err := pool.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
+				return err
+			}
+			if one != 1 {
+				return errors.New("SELECT 1 returned an unexpected value")
+			}
+			ran.Store(true)
+			return nil
+		}}},
+	})
+	if err := runner.RunOnce(ctx); err != nil {
+		t.Fatalf("RunOnce() with pool_max_conns=1 error = %v", err)
+	}
+	if !ran.Load() {
+		t.Error("task using the only pool connection did not run; the lock consumed a pool connection")
+	}
+}
+
 func TestRunnerStartStopAndInFlightTickWait(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t)
 	var runs atomic.Int32
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	runner := New(Options{
+	runner := maintenance.New(maintenance.Options{
 		Pool:     pool,
 		Interval: 5 * time.Millisecond,
-		Tasks: []Task{{Name: "blocking", Run: func(context.Context) error {
+		Tasks: []maintenance.Task{{Name: "blocking", Run: func(context.Context) error {
 			runs.Add(1)
 			select {
 			case entered <- struct{}{}:
@@ -236,5 +369,56 @@ func TestRunnerStartStopAndInFlightTickWait(t *testing.T) {
 	}
 	if err := runner.Stop(ctx); err != nil {
 		t.Errorf("second Stop() error = %v", err)
+	}
+}
+
+func TestStopReturnsContextErrorWhenInFlightTickDoesNotFinish(t *testing.T) {
+	pool := openPool(t)
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseTask := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(releaseTask)
+
+	runner := maintenance.New(maintenance.Options{
+		Pool:     pool,
+		Interval: 5 * time.Millisecond,
+		Tasks: []maintenance.Task{{Name: "stubborn", Run: func(context.Context) error {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			close(finished)
+			return nil
+		}}},
+	})
+	runner.Start()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not start its first tick")
+	}
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	err := runner.Stop(stopCtx)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Stop() error = %v, want context.DeadlineExceeded while the task ignored cancellation", err)
+	}
+
+	releaseTask()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking task did not finish after release")
+	}
+	stopCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runner.Stop(stopCtx); err != nil {
+		t.Errorf("Stop() after the in-flight tick finished error = %v", err)
 	}
 }

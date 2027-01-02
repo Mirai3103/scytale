@@ -22,6 +22,9 @@ describe("safeReturnPath", () => {
     "/orgs/1\r\nLocation: https://evil.example",
     "/login",
     "/login/",
+    "/LOGIN",
+    "/Login/",
+    "/login//",
     "/login?redirect=/orgs/1",
     "/login/?redirect=/orgs/1",
   ])("refuses %s", (path) => {

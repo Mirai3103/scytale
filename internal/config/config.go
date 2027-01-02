@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -755,16 +756,20 @@ func validatePublicURL(raw string, cookieSecure bool) (*url.URL, string) {
 	if u.User != nil {
 		return nil, "must not include user information"
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return nil, "must not include a query or fragment"
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
-		canonicalizeURLHost(u)
+		if err := CanonicalizeURL(u); err != nil {
+			return nil, "must have a valid host"
+		}
 		return u, ""
 	case "http":
 		if isLoopbackHost(u.Hostname()) || !cookieSecure {
-			canonicalizeURLHost(u)
+			if err := CanonicalizeURL(u); err != nil {
+				return nil, "must have a valid host"
+			}
 			return u, ""
 		}
 		return nil, "must use https unless the host is loopback or SCYTALE_COOKIE_SECURE=false"
@@ -773,13 +778,30 @@ func validatePublicURL(raw string, cookieSecure bool) (*url.URL, string) {
 	}
 }
 
-// canonicalizeURLHost lowercases the scheme and host and drops an explicit
-// default port (https:443, http:80) so configured origins compare equal to
-// the lowercase, default-port-free Origin header browsers send. IPv6 hosts
-// keep their brackets and non-default ports are preserved.
-func canonicalizeURLHost(u *url.URL) {
+// CanonicalizeURL normalizes an HTTP(S) URL's scheme and host in place so it
+// compares equal to the origin browsers send: lowercase scheme and host,
+// RFC 5952 compressed IP literals, and no explicit default port (https:443,
+// http:80). Non-default ports, URL paths and the query remain unchanged.
+func CanonicalizeURL(u *url.URL) error {
+	if u == nil {
+		return errors.New("URL is required")
+	}
 	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("URL scheme must be http or https")
+	}
 	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return errors.New("URL host is required")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return errors.New("URL host must not include a zone")
+		}
+		host = addr.String()
+	} else if strings.Contains(host, ":") {
+		return errors.New("URL host is invalid")
+	}
 	port := u.Port()
 	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
 		port = ""
@@ -792,6 +814,25 @@ func canonicalizeURLHost(u *url.URL) {
 	}
 	u.Scheme = scheme
 	u.Host = host
+	return nil
+}
+
+// CanonicalOrigin validates that raw is an HTTP(S) origin without user
+// information, query, fragment or a path other than "/", then returns it in
+// the form browsers send in the Origin header. IPv6 zone identifiers are
+// rejected and IPv6 literals use RFC 5952 compression.
+func CanonicalOrigin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", errors.New("not an origin")
+	}
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", errors.New("not an origin")
+	}
+	if err := CanonicalizeURL(u); err != nil {
+		return "", err
+	}
+	return u.Scheme + "://" + u.Host, nil
 }
 
 func parseTrustedProxies(raw string) ([]netip.Prefix, string) {
@@ -818,16 +859,11 @@ func parseTrustedOrigins(raw string) ([]string, string) {
 	origins := make([]string, 0, len(parts))
 	for i, part := range parts {
 		part = strings.TrimSpace(part)
-		u, err := url.Parse(part)
+		origin, err := CanonicalOrigin(part)
 		if err != nil {
 			return nil, fmt.Sprintf("entry %d must be an origin", i+1)
 		}
-		scheme := strings.ToLower(u.Scheme)
-		if (scheme != "http" && scheme != "https") || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-			return nil, fmt.Sprintf("entry %d must be an origin", i+1)
-		}
-		canonicalizeURLHost(u)
-		origins = append(origins, u.Scheme+"://"+u.Host)
+		origins = append(origins, origin)
 	}
 	return origins, ""
 }

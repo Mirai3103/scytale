@@ -1,4 +1,13 @@
 /**
+ * Returns whether a browser pathname is the login route. TanStack Router route
+ * matching is case-insensitive and ignores trailing slashes, so /LOGIN,
+ * /Login/, and /login// all reach the login page.
+ */
+export function isLoginPath(pathname: string): boolean {
+  return pathname.replace(/\/+$/, "").toLowerCase() === "/login";
+}
+
+/**
  * Returns a return address only when it is a path inside Scytale. External
  * URLs, protocol-relative addresses, backslashes and control characters are
  * refused and fall back to "/".
@@ -25,11 +34,7 @@ export function safeReturnPath(raw: string | undefined | null): string {
   if (parsed.origin !== "https://scytale.invalid") {
     return "/";
   }
-  if (
-    parsed.pathname.startsWith("//") ||
-    parsed.pathname === "/login" ||
-    parsed.pathname === "/login/"
-  ) {
+  if (parsed.pathname.startsWith("//") || isLoginPath(parsed.pathname)) {
     return "/";
   }
   return `${parsed.pathname}${parsed.search}${parsed.hash}`;

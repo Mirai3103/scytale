@@ -24,8 +24,14 @@ func TestTouchUserSessionOnlyMovesLastSeenForward(t *testing.T) {
 	}
 	t.Cleanup(pool.Close)
 
-	userID := uuid.New()
-	sessionID := uuid.New()
+	userID, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("NewV7() for User: %v", err)
+	}
+	sessionID, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("NewV7() for User Session: %v", err)
+	}
 	const validHash = "$argon2id$v=19$m=65536,t=2,p=1$c2FsdA$aGFzaA"
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO users (id, email, name, password_hash, is_instance_admin)

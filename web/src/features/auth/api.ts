@@ -25,7 +25,12 @@ export function useLogin() {
 }
 
 export function useLogout() {
-  return useMutation(logoutMutation());
+  // Sign-out handles a 401 itself: the expired session still ends with a clean
+  // sign-out and no return-path redirect, so the global handler must not race.
+  return useMutation({
+    ...logoutMutation(),
+    meta: { ignoreSessionExpiry: true },
+  });
 }
 
 export function currentUserQueryKey() {

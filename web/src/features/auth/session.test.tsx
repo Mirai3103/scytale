@@ -151,6 +151,7 @@ describe("signed-in session handling", () => {
 
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/login");
+      expect(router.state.location.search).toEqual({});
     });
     expect(queryClient.getQueryData(["cached-data"])).toBeUndefined();
     await waitFor(() => {
@@ -189,6 +190,7 @@ describe("signed-in session handling", () => {
 
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/login");
+      expect(router.state.location.search).toEqual({});
     });
     expect(queryClient.getQueryData(["cached-data"])).toBeUndefined();
     await waitFor(() => {

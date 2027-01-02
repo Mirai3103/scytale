@@ -1,6 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useQueryClient } from "@tanstack/react-query";
-import { useRouter } from "@tanstack/react-router";
 import { useId } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
@@ -12,7 +11,6 @@ import { applyFieldErrors } from "@/lib/form-errors";
 import { problemOf } from "@/lib/problem";
 import { dismissToastsByTitle, showToast } from "@/lib/toast";
 import { currentUserQueryKey, useLogin } from "./api";
-import { safeReturnPath } from "./return-path";
 
 const loginSchema = z.object({
   email: z.string().min(1, "Enter your email address."),
@@ -21,18 +19,17 @@ const loginSchema = z.object({
 
 type LoginValues = z.infer<typeof loginSchema>;
 
-type LoginPageProps = {
-  redirect?: string;
-};
-
 const LOGIN_FIELD_LOCATIONS = {
   email: ["body.email", "email"],
   password: ["body.password", "password"],
 } as const;
 
-/** Email/password sign-in page. The server is authoritative; field errors map by location. */
-export function LoginPage({ redirect }: LoginPageProps) {
-  const router = useRouter();
+/**
+ * Email/password sign-in page. The server is authoritative; field errors map
+ * by location. After sign-in the cached User flips the parent login route to
+ * its single redirect, so this component never starts a competing navigation.
+ */
+export function LoginPage() {
   const queryClient = useQueryClient();
   const login = useLogin();
   const emailId = useId();
@@ -51,11 +48,9 @@ export function LoginPage({ redirect }: LoginPageProps) {
   async function onSubmit(values: LoginValues) {
     try {
       const user = await login.mutateAsync({ body: values });
-      queryClient.setQueryData(currentUserQueryKey(), user);
-      const target = safeReturnPath(redirect);
       dismissToastsByTitle("Sign in failed");
       reset();
-      await router.navigate({ href: target, replace: true });
+      queryClient.setQueryData(currentUserQueryKey(), user);
     } catch (error) {
       const problem = problemOf(error);
       const hasFieldError = problem

@@ -4,6 +4,7 @@ import {
   createRouter,
   Navigate,
   Outlet,
+  type RegisteredRouter,
   type RouterHistory,
 } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
@@ -59,11 +60,13 @@ function LoginRoute() {
     return <PageLoading />;
   }
   if (currentUser.isSuccess) {
-    return <Navigate to={safeReturnPath(search.redirect)} replace />;
+    return (
+      <Navigate<RegisteredRouter, string, string> href={safeReturnPath(search.redirect)} replace />
+    );
   }
   return (
     <Suspense fallback={<PageLoading />}>
-      <LoginPage redirect={search.redirect} />
+      <LoginPage />
     </Suspense>
   );
 }

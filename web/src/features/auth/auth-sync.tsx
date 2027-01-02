@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { type ReactNode, useEffect } from "react";
 import { onUnauthorized, subscribeLogout } from "@/lib/session-sync";
+import { isLoginPath } from "./return-path";
 
 /**
  * Watches for session end in this tab (a 401 from a signed-in page) and in
@@ -16,7 +17,7 @@ export function AuthSync({ children }: { children: ReactNode }) {
   useEffect(() => {
     const goToLogin = () => {
       const current = router.state.location;
-      if (current.pathname === "/login") {
+      if (isLoginPath(current.pathname)) {
         return;
       }
       const redirect = current.href.startsWith("/") ? current.href : current.pathname;

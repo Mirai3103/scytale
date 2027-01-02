@@ -1,4 +1,12 @@
-import type { Problem } from "@/api/generated";
+import type { FieldError, Problem } from "@/api/generated";
+
+function isFieldError(value: unknown): value is FieldError {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.location === "string" && typeof candidate.message === "string";
+}
 
 /** Returns the RFC 9457 problem carried by an error, when present. */
 export function problemOf(error: unknown): Problem | undefined {
@@ -11,7 +19,8 @@ export function problemOf(error: unknown): Problem | undefined {
     typeof candidate.code !== "string" ||
     typeof candidate.detail !== "string" ||
     typeof candidate.request_id !== "string" ||
-    !Array.isArray(candidate.errors)
+    !Array.isArray(candidate.errors) ||
+    !candidate.errors.every(isFieldError)
   ) {
     return undefined;
   }

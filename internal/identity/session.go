@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/audit"
@@ -196,7 +197,10 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	if err := tx.Commit(ctx); err != nil {
 		return LoginResult{}, fmt.Errorf("commit login transaction: %w", err)
 	}
-	maxAge := int(s.webSessionMaxTTL / time.Second)
+	maxAge := math.MaxInt32
+	if seconds := s.webSessionMaxTTL / time.Second; seconds < math.MaxInt32 {
+		maxAge = int(seconds)
+	}
 	if maxAge < 1 {
 		maxAge = 1
 	}

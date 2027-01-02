@@ -31,7 +31,10 @@ export function createQueryClient(): QueryClient {
       },
     }),
     mutationCache: new MutationCache({
-      onError: (error) => {
+      onError: (error, _variables, _onMutateResult, mutation) => {
+        if (mutation.meta?.ignoreSessionExpiry === true) {
+          return;
+        }
         if (client) {
           handleSessionError(error, client);
         }

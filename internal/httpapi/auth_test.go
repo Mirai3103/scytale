@@ -540,12 +540,18 @@ func TestHEADResolvesGETOperationsWithoutBypassingAuthentication(t *testing.T) {
 		return resp
 	}
 	getResp := request(http.MethodGet)
-	getBody, _ := io.ReadAll(getResp.Body)
+	getBody, err := io.ReadAll(getResp.Body)
+	if err != nil {
+		t.Fatalf("read GET /api/v1/users/me body: %v", err)
+	}
 	if getResp.StatusCode != http.StatusOK || len(getBody) == 0 {
 		t.Fatalf("GET /api/v1/users/me = %d %q, want 200 with a body", getResp.StatusCode, getBody)
 	}
 	headResp := request(http.MethodHead)
-	headBody, _ := io.ReadAll(headResp.Body)
+	headBody, err := io.ReadAll(headResp.Body)
+	if err != nil {
+		t.Fatalf("read HEAD /api/v1/users/me body: %v", err)
+	}
 	if headResp.StatusCode != getResp.StatusCode {
 		t.Errorf("HEAD status = %d, want GET status %d", headResp.StatusCode, getResp.StatusCode)
 	}
