@@ -35,16 +35,37 @@ const (
 	idleTimeout       = 60 * time.Second
 )
 
+// version is the server's release identity, set at link time with
+// -ldflags "-X main.version=1.2.3". The default, "dev", is a source or
+// unreleased build; development builds count as the newest release for schema
+// compatibility.
+var version = "dev"
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stderr))
 }
 
 func run(args []string, output io.Writer) int {
 	if len(args) > 0 {
-		logging.New(output, slog.LevelError).Error("unexpected arguments: this version of scytale-server accepts no arguments")
-		return 2
+		switch args[0] {
+		case "migrate":
+			if len(args) > 1 {
+				logging.New(output, slog.LevelError).Error("unexpected arguments for migrate")
+				return 2
+			}
+			return runMigrate(output)
+		default:
+			logging.New(output, slog.LevelError).Error("unknown command: expected no arguments or migrate")
+			return 2
+		}
 	}
-	cfg, warnings, err := config.Load()
+
+	release, err := postgres.ParseRelease(version)
+	if err != nil {
+		logging.New(output, slog.LevelError).Error("invalid build version", slog.String("error", err.Error()))
+		return 1
+	}
+	cfg, warnings, err := config.LoadServer()
 	logger := logging.New(output, cfg.LogLevel)
 	for _, warning := range warnings {
 		logger.Warn("configuration warning", slog.String("warning", warning))
@@ -57,16 +78,46 @@ func run(args []string, output io.Writer) int {
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 
-	if err := serve(cfg, logger, signals, postgres.Migrate, drainPeriod, inflightTimeout); err != nil {
+	if err := serve(release, cfg, logger, signals, postgres.Migrate, drainPeriod, inflightTimeout); err != nil {
 		logger.Error("server error", slog.String("error", err.Error()))
 		return 1
 	}
 	return 0
 }
 
+// runMigrate applies the embedded migrations using the migrate command's own
+// settings and exits. It never starts the HTTP listener or parses server-only
+// settings.
+func runMigrate(output io.Writer) int {
+	cfg, warnings, err := config.LoadMigrate()
+	logger := logging.New(output, cfg.LogLevel)
+	for _, warning := range warnings {
+		logger.Warn("configuration warning", slog.String("warning", warning))
+	}
+	if err != nil {
+		logger.Error("configuration error", slog.String("error", err.Error()))
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	pool, err := postgres.Open(ctx, cfg.DatabaseURL.Reveal())
+	if err != nil {
+		logger.Error("migrate error", slog.String("error", err.Error()))
+		return 1
+	}
+	defer pool.Close()
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		logger.Error("migrate error", slog.String("error", err.Error()))
+		return 1
+	}
+	logger.Info("migrations applied")
+	return 0
+}
+
 // serve starts the HTTP listener before migrating, then reports readiness and
 // drains requests on the first shutdown signal.
 func serve(
+	release postgres.Release,
 	cfg config.Config,
 	logger *slog.Logger,
 	signals <-chan os.Signal,
@@ -83,14 +134,11 @@ func serve(
 		if err := pool.Ping(ctx); err != nil {
 			return err
 		}
-		current, err := postgres.SchemaCurrent(ctx, pool)
+		info, err := postgres.InspectSchema(ctx, pool, release)
 		if err != nil {
 			return err
 		}
-		if !current {
-			return errors.New("schema is not current")
-		}
-		return nil
+		return usableSchemaError(info, release)
 	})
 
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
@@ -144,7 +192,7 @@ func serve(
 		}
 	}()
 
-	startupErr := applyStartup(startupCtx, cfg, pool, migrate)
+	startupErr := applyStartup(startupCtx, cfg, release, pool, migrate)
 	switch {
 	case startupErr != nil && !shutdownRequested.Load():
 		_ = srv.Close()
@@ -197,29 +245,70 @@ func logServeError(logger *slog.Logger, err error) {
 	}
 }
 
+// applyStartup checks the schema against this build and, when auto-migration
+// is enabled, applies migrations only if the schema is behind. A schema ahead
+// of this build or requiring a newer release is refused with or without
+// auto-migration.
 func applyStartup(
 	ctx context.Context,
 	cfg config.Config,
+	release postgres.Release,
 	pool *pgxpool.Pool,
 	migrate func(context.Context, *pgxpool.Pool) error,
 ) error {
-	if cfg.AutoMigrate {
-		if err := migrate(ctx, pool); err != nil {
-			return fmt.Errorf("migrate database: %w", err)
-		}
-	}
 	if err := pool.Ping(ctx); err != nil {
 		return fmt.Errorf("connect to database: %w", err)
 	}
-	current, err := postgres.SchemaCurrent(ctx, pool)
+	info, err := postgres.InspectSchema(ctx, pool, release)
 	if err != nil {
 		return fmt.Errorf("check database schema: %w", err)
 	}
-	if !current {
+	switch info.State {
+	case postgres.SchemaStateCurrent, postgres.SchemaStateCompatibleAhead:
+		return nil
+	case postgres.SchemaStateBehind:
 		if !cfg.AutoMigrate {
-			return errors.New("database schema is out of date and automatic migration is disabled")
+			return errors.New(`database schema is out of date and automatic migration is disabled; run "scytale-server migrate" to apply migrations`)
 		}
-		return errors.New("database schema is out of date after migration")
+	case postgres.SchemaStateAhead, postgres.SchemaStateNeedsNewerRelease:
+		return incompatibleSchemaError(info, release)
+	}
+	if err := migrate(ctx, pool); err != nil {
+		return fmt.Errorf("migrate database: %w", err)
+	}
+	info, err = postgres.InspectSchema(ctx, pool, release)
+	if err != nil {
+		return fmt.Errorf("check database schema: %w", err)
+	}
+	if err := usableSchemaError(info, release); err != nil {
+		return fmt.Errorf("database schema is not usable after migration: %w", err)
+	}
+	return nil
+}
+
+// usableSchemaError reports whether the running server may use the schema:
+// current or a compatible schema ahead. A behind schema, an unverifiable
+// schema ahead, or one requiring a newer release is not usable.
+func usableSchemaError(info postgres.SchemaInfo, release postgres.Release) error {
+	switch info.State {
+	case postgres.SchemaStateCurrent, postgres.SchemaStateCompatibleAhead:
+		return nil
+	case postgres.SchemaStateBehind:
+		return errors.New("database schema is behind this build")
+	case postgres.SchemaStateAhead, postgres.SchemaStateNeedsNewerRelease:
+		return incompatibleSchemaError(info, release)
+	}
+	return errors.New("database schema is not usable")
+}
+
+func incompatibleSchemaError(info postgres.SchemaInfo, release postgres.Release) error {
+	switch info.State {
+	case postgres.SchemaStateAhead:
+		return fmt.Errorf("database schema version %d is newer than the newest migration in this build (%d)", info.AppliedVersion, info.LatestVersion)
+	case postgres.SchemaStateNeedsNewerRelease:
+		return fmt.Errorf("database schema requires scytale-server release %s or newer; this build is %s", info.RequiredRelease, release.String())
+	case postgres.SchemaStateCurrent, postgres.SchemaStateBehind, postgres.SchemaStateCompatibleAhead:
+		return nil
 	}
 	return nil
 }

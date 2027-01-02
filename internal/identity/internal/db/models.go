@@ -12,3 +12,10 @@ type Instance struct {
 	ID            pgtype.UUID
 	InitializedAt pgtype.Timestamptz
 }
+
+type SchemaRelease struct {
+	Version        int64
+	Migration      string
+	MinimumRelease string
+	RecordedAt     pgtype.Timestamptz
+}

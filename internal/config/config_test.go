@@ -39,7 +39,7 @@ func noFiles(t *testing.T) func(string) ([]byte, error) {
 
 func parse(t *testing.T, env []string) (config.Config, []string, error) {
 	t.Helper()
-	return config.Parse(env, noFiles(t))
+	return config.ParseServer(env, noFiles(t))
 }
 
 func TestParseDefaults(t *testing.T) {
@@ -97,7 +97,7 @@ func TestParseReportsAllProblemsAtOnceWithoutValues(t *testing.T) {
 		"SCYTALE_BOOTSTRAP_TOKEN=" + secret,
 		"SCYTALE_BOOTSTRAP_TOKEN_FILE=/does/not/matter",
 	}
-	_, _, err := config.Parse(env, noFiles(t))
+	_, _, err := config.ParseServer(env, noFiles(t))
 	if err == nil {
 		t.Fatal("Parse() error = nil, want configuration error")
 	}
@@ -176,7 +176,7 @@ func TestParseFileVariants(t *testing.T) {
 	}
 	dbPath := write("db", baseDB+"\n")
 	tokenPath := write("token", "file-token\n")
-	cfg, warnings, err := config.Parse([]string{
+	cfg, warnings, err := config.ParseServer([]string{
 		"SCYTALE_DATABASE_URL_FILE=" + dbPath,
 		"SCYTALE_PUBLIC_URL=" + basePublic,
 		"SCYTALE_BOOTSTRAP_TOKEN_FILE=" + tokenPath,
@@ -209,6 +209,248 @@ func TestParseIgnoresMigrateDatabaseURL(t *testing.T) {
 	}
 }
 
+func parseMigrate(t *testing.T, env []string) (config.MigrateConfig, []string, error) {
+	t.Helper()
+	return config.ParseMigrate(env, noFiles(t))
+}
+
+func TestParseMigrateUsesDatabaseURLAndLogLevelOnly(t *testing.T) {
+	cfg, warnings, err := parseMigrate(t, []string{
+		"SCYTALE_DATABASE_URL=" + baseDB,
+		"SCYTALE_LOG_LEVEL=debug",
+	})
+	if err != nil {
+		t.Fatalf("ParseMigrate() error = %v", err)
+	}
+	if cfg.DatabaseURL.Reveal() != baseDB {
+		t.Errorf("DatabaseURL = %q, want %q", cfg.DatabaseURL.Reveal(), baseDB)
+	}
+	if cfg.LogLevel != slog.LevelDebug {
+		t.Errorf("LogLevel = %v, want debug", cfg.LogLevel)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+}
+
+func TestParseMigratePrefersMigrateDatabaseURLAndIgnoresServerSettings(t *testing.T) {
+	const migrateDB = "postgres://migrator:secret@localhost:5432/scytale?sslmode=disable" //nolint:gosec // test fixture, not a real credential
+	cfg, warnings, err := parseMigrate(t, []string{
+		"SCYTALE_DATABASE_URL=not-a-url",
+		"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+		"SCYTALE_PUBLIC_URL=not-a-url",
+		"SCYTALE_AUTO_MIGRATE=maybe",
+		"SCYTALE_AUDIT_RETENTION_DAYS=nonsense",
+		"SCYTALE_COOKIE_SECURE=maybe",
+		"SCYTALE_DATABASE_URL_FILE=/does/not/exist",
+	})
+	if err != nil {
+		t.Fatalf("ParseMigrate() error = %v", err)
+	}
+	if cfg.DatabaseURL.Reveal() != migrateDB {
+		t.Errorf("DatabaseURL = %q, want the migrate URL", cfg.DatabaseURL.Reveal())
+	}
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+}
+
+func TestParseMigrateAcceptsFileVariants(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	migratePath := write("migrate", baseDB+"\n")
+	cfg, _, err := config.ParseMigrate([]string{
+		"SCYTALE_MIGRATE_DATABASE_URL_FILE=" + migratePath,
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatalf("ParseMigrate() with migrate file error = %v", err)
+	}
+	if cfg.DatabaseURL.Reveal() != baseDB {
+		t.Errorf("DatabaseURL = %q, want file value with trailing newline trimmed", cfg.DatabaseURL.Reveal())
+	}
+
+	databasePath := write("database", baseDB+"\n")
+	cfg, _, err = config.ParseMigrate([]string{
+		"SCYTALE_DATABASE_URL_FILE=" + databasePath,
+	}, os.ReadFile)
+	if err != nil {
+		t.Fatalf("ParseMigrate() with database file error = %v", err)
+	}
+	if cfg.DatabaseURL.Reveal() != baseDB {
+		t.Errorf("DatabaseURL = %q, want database file value", cfg.DatabaseURL.Reveal())
+	}
+}
+
+func TestParseMigrateReportsAllProblemsAtOnceWithoutValues(t *testing.T) {
+	_, _, err := parseMigrate(t, []string{
+		"SCYTALE_MIGRATE_DATABASE_URL=" + secret,
+		"SCYTALE_MIGRATE_DATABASE_URL_FILE=" + secret,
+		"SCYTALE_LOG_LEVEL=trace",
+	})
+	if err == nil {
+		t.Fatal("ParseMigrate() error = nil, want configuration error")
+	}
+	msg := err.Error()
+	for _, name := range []string{"SCYTALE_MIGRATE_DATABASE_URL", "SCYTALE_LOG_LEVEL"} {
+		if !strings.Contains(msg, name) {
+			t.Errorf("error %q does not name %s", msg, name)
+		}
+	}
+	if strings.Contains(msg, secret) {
+		t.Errorf("error %q leaks a setting value", msg)
+	}
+	var cfgErr *config.ConfigError
+	if !errors.As(err, &cfgErr) {
+		t.Errorf("error type = %T, want *config.ConfigError", err)
+	}
+	if len(cfgErr.Problems) < 2 {
+		t.Errorf("Problems = %d, want every problem reported in one run", len(cfgErr.Problems))
+	}
+}
+
+func TestParseMigrateRejectsBothDirectAndFileForms(t *testing.T) {
+	_, _, err := parseMigrate(t, []string{
+		"SCYTALE_DATABASE_URL=" + baseDB,
+		"SCYTALE_MIGRATE_DATABASE_URL=" + baseDB,
+		"SCYTALE_MIGRATE_DATABASE_URL_FILE=" + secret,
+	})
+	if err == nil {
+		t.Fatal("ParseMigrate() error = nil, want conflict error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "SCYTALE_MIGRATE_DATABASE_URL") || !strings.Contains(msg, "SCYTALE_MIGRATE_DATABASE_URL_FILE") {
+		t.Errorf("error %q does not name both conflicting settings", msg)
+	}
+	if strings.Contains(msg, secret) || strings.Contains(msg, baseDB) {
+		t.Errorf("error %q leaks a setting value", msg)
+	}
+
+	_, _, err = parseMigrate(t, []string{
+		"SCYTALE_DATABASE_URL=" + baseDB,
+		"SCYTALE_DATABASE_URL_FILE=" + secret,
+	})
+	if err == nil {
+		t.Fatal("ParseMigrate() error = nil, want fallback conflict error")
+	}
+	if !strings.Contains(err.Error(), "SCYTALE_DATABASE_URL_FILE") {
+		t.Errorf("error %q does not name the fallback file setting", err)
+	}
+}
+
+func TestParseMigrateRequiresADatabaseURL(t *testing.T) {
+	_, _, err := parseMigrate(t, nil)
+	if err == nil {
+		t.Fatal("ParseMigrate() error = nil, want required database URL error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "SCYTALE_MIGRATE_DATABASE_URL") || !strings.Contains(msg, "SCYTALE_DATABASE_URL") {
+		t.Errorf("error %q does not name both database URL settings", msg)
+	}
+}
+
+func TestParseMigrateRejectsInvalidValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     []string
+		setting string
+	}{
+		{"invalid url", []string{"SCYTALE_MIGRATE_DATABASE_URL=not-a-url"}, "SCYTALE_MIGRATE_DATABASE_URL"},
+		{"invalid fallback url", []string{"SCYTALE_DATABASE_URL=not-a-url"}, "SCYTALE_DATABASE_URL"},
+		{"empty migrate url", []string{"SCYTALE_MIGRATE_DATABASE_URL="}, "SCYTALE_MIGRATE_DATABASE_URL"},
+		{"invalid log level", []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_LOG_LEVEL=trace"}, "SCYTALE_LOG_LEVEL"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parseMigrate(t, tc.env)
+			if err == nil {
+				t.Fatal("ParseMigrate() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), tc.setting) {
+				t.Errorf("error %q does not name %s", err, tc.setting)
+			}
+			if strings.Contains(err.Error(), "not-a-url") {
+				t.Errorf("error %q leaks value", err)
+			}
+		})
+	}
+}
+
+func TestParseMigrateUnreadableFileNamesSettingOnly(t *testing.T) {
+	_, _, err := config.ParseMigrate([]string{
+		"SCYTALE_MIGRATE_DATABASE_URL_FILE=/nonexistent/" + secret,
+	}, func(string) ([]byte, error) {
+		return nil, os.ErrPermission
+	})
+	if err == nil {
+		t.Fatal("ParseMigrate() error = nil, want error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("error %q leaks path", err)
+	}
+	if !strings.Contains(err.Error(), "SCYTALE_MIGRATE_DATABASE_URL_FILE") {
+		t.Errorf("error %q does not name the setting", err)
+	}
+}
+
+func TestParseMigrateUnknownScytaleSettingWarns(t *testing.T) {
+	_, warnings, err := parseMigrate(t, []string{
+		"SCYTALE_MIGRATE_DATABASE_URL=" + baseDB,
+		"SCYTALE_TYPO=whatever",
+		"OTHER_VAR=ignored",
+	})
+	if err != nil {
+		t.Fatalf("ParseMigrate() error = %v", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "SCYTALE_TYPO") {
+		t.Errorf("warnings = %v, want one warning naming SCYTALE_TYPO", warnings)
+	}
+	if strings.Contains(warnings[0], "whatever") {
+		t.Errorf("warning %q leaks value", warnings[0])
+	}
+}
+
+func TestParseMigrateDatabaseConnectionWarning(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		warning bool
+	}{
+		{"local no sslmode", "postgres://u:p@localhost:5432/db", false},
+		{"loopback IP", "postgres://u:p@127.0.0.1:5432/db?sslmode=disable", false},
+		{"remote disable", "postgres://u:p@db.example.com:5432/db?sslmode=disable", true},
+		{"remote verify-full", "postgres://u:p@db.example.com:5432/db?sslmode=verify-full", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, warnings, err := parseMigrate(t, []string{
+				"SCYTALE_MIGRATE_DATABASE_URL=" + tc.url,
+			})
+			if err != nil {
+				t.Fatalf("ParseMigrate() error = %v", err)
+			}
+			got := false
+			for _, warning := range warnings {
+				if strings.Contains(warning, "SCYTALE_MIGRATE_DATABASE_URL") && strings.Contains(warning, "verify-full") {
+					got = true
+				}
+				if strings.Contains(warning, tc.url) {
+					t.Errorf("warning %q leaks the database URL", warning)
+				}
+			}
+			if got != tc.warning {
+				t.Errorf("warning = %v, want %v (warnings: %v)", got, tc.warning, warnings)
+			}
+		})
+	}
+}
+
 func TestParseAcceptsPoolOnlyOptions(t *testing.T) {
 	cfg, warnings, err := parse(t, []string{
 		"SCYTALE_DATABASE_URL=postgres://scytale:postgres@localhost:5432/scytale?sslmode=disable&pool_max_conns=5",
@@ -227,7 +469,7 @@ func TestParseAcceptsPoolOnlyOptions(t *testing.T) {
 
 func TestParseUnreadableFileNamesSettingOnly(t *testing.T) {
 	env := baseEnv("SCYTALE_DATABASE_URL_FILE=/nonexistent/" + secret)
-	_, _, err := config.Parse(env, func(string) ([]byte, error) {
+	_, _, err := config.ParseServer(env, func(string) ([]byte, error) {
 		return nil, os.ErrPermission
 	})
 	if err == nil {

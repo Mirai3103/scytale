@@ -81,6 +81,14 @@ func (e *ConfigError) Error() string {
 	return strings.Join(e.Problems, "; ")
 }
 
+// MigrateConfig is the validated configuration for the migrate command. The
+// migrate command uses only the database URL and the log level, so it
+// requires no server settings and validates none of them.
+type MigrateConfig struct {
+	DatabaseURL redact.Value
+	LogLevel    slog.Level
+}
+
 var knownNames = map[string]struct{}{
 	envDatabaseURL:                     {},
 	envDatabaseURL + fileSuffix:        {},
@@ -101,39 +109,102 @@ var knownNames = map[string]struct{}{
 	envTestDatabaseURL:                 {},
 }
 
-// Load reads configuration from the process environment.
-func Load() (Config, []string, error) {
-	return Parse(os.Environ(), os.ReadFile)
+// LoadServer reads the server configuration from the process environment.
+func LoadServer() (Config, []string, error) {
+	return ParseServer(os.Environ(), os.ReadFile)
+}
+
+// LoadMigrate reads the migrate command configuration from the process
+// environment.
+func LoadMigrate() (MigrateConfig, []string, error) {
+	return ParseMigrate(os.Environ(), os.ReadFile)
 }
 
 // TestDatabaseURL returns the database URL tests must use. It is the only
-// environment read outside Load, kept here so configuration stays the single
-// owner of environment variables.
+// environment read outside the Load functions, kept here so configuration
+// stays the single owner of environment variables.
 func TestDatabaseURL() string {
 	return os.Getenv(envTestDatabaseURL)
 }
 
-// Parse builds Config from an environment slice and file reader. It reports
-// every problem in one run and never embeds a setting value in an error or
-// warning.
-func Parse(environ []string, readFile func(string) ([]byte, error)) (Config, []string, error) {
-	values := make(map[string]string, len(environ))
-	unknown := make(map[string]struct{})
+// environment is the raw process environment shared by the command parsers.
+// Each command validates only the settings it uses.
+type environment struct {
+	values   map[string]string
+	unknown  map[string]struct{}
+	problems []string
+	readFile func(string) ([]byte, error)
+}
+
+func readEnvironment(environ []string, readFile func(string) ([]byte, error)) *environment {
+	env := &environment{
+		values:   make(map[string]string, len(environ)),
+		unknown:  make(map[string]struct{}),
+		readFile: readFile,
+	}
 	for _, entry := range environ {
 		name, value, _ := strings.Cut(entry, "=")
-		values[name] = value
+		env.values[name] = value
 		if strings.HasPrefix(name, envPrefix) {
 			if _, known := knownNames[name]; !known {
-				unknown[name] = struct{}{}
+				env.unknown[name] = struct{}{}
 			}
 		}
 	}
+	return env
+}
 
-	var problems []string
-	var warnings []string
-	addProblem := func(format string, args ...any) {
-		problems = append(problems, fmt.Sprintf(format, args...))
+func (e *environment) addProblem(format string, args ...any) {
+	e.problems = append(e.problems, fmt.Sprintf(format, args...))
+}
+
+// resolve returns a setting's value. For sensitive settings, setting both the
+// direct and _FILE forms is an error. A problem is recorded on the environment
+// and ok is false when the setting has no usable value.
+func (e *environment) resolve(name string, sensitive bool) (string, bool) {
+	direct, hasDirect := e.values[name]
+	fileValue, hasFile := e.values[name+fileSuffix]
+	if !sensitive {
+		return direct, hasDirect
 	}
+	if hasDirect && hasFile {
+		e.addProblem("%s: set either %s or %s, not both", name, name, name+fileSuffix)
+		return "", false
+	}
+	if hasDirect {
+		return direct, true
+	}
+	if !hasFile {
+		return "", false
+	}
+	data, err := e.readFile(fileValue)
+	if err != nil {
+		e.addProblem("%s: cannot read the file named by %s", name+fileSuffix, name+fileSuffix)
+		return "", false
+	}
+	return strings.TrimRight(string(data), "\r\n"), true
+}
+
+// warnings combines the given warnings with unknown-setting warnings, sorted.
+func (e *environment) warnings(others ...string) []string {
+	warnings := slices.Clone(others)
+	for name := range e.unknown {
+		warnings = append(warnings, "unknown setting "+name)
+	}
+	slices.Sort(warnings)
+	return warnings
+}
+
+// ParseServer builds the server Config from an environment slice and file
+// reader. It reports every problem in one run and never embeds a setting
+// value in an error or warning. It parses only server settings: the migrate
+// command's SCYTALE_MIGRATE_DATABASE_URL is known but deliberately ignored.
+func ParseServer(environ []string, readFile func(string) ([]byte, error)) (Config, []string, error) {
+	env := readEnvironment(environ, readFile)
+	values := env.values
+	var warnings []string
+	addProblem := env.addProblem
+	resolve := env.resolve
 
 	cfg := Config{
 		CookieSecure:       true,
@@ -143,30 +214,6 @@ func Parse(environ []string, readFile func(string) ([]byte, error)) (Config, []s
 		LogLevel:           parseLogLevel(defaultLogLevel),
 		WebSessionIdleTTL:  defaultWebSessionIdleTTL,
 		WebSessionMaxTTL:   defaultWebSessionMaxTTL,
-	}
-
-	resolve := func(name string, sensitive bool) (string, bool) {
-		direct, hasDirect := values[name]
-		fileValue, hasFile := values[name+fileSuffix]
-		if !sensitive {
-			return direct, hasDirect
-		}
-		if hasDirect && hasFile {
-			addProblem("%s: set either %s or %s, not both", name, name, name+fileSuffix)
-			return "", false
-		}
-		if hasDirect {
-			return direct, true
-		}
-		if !hasFile {
-			return "", false
-		}
-		data, err := readFile(fileValue)
-		if err != nil {
-			addProblem("%s: cannot read the file named by %s", name+fileSuffix, name+fileSuffix)
-			return "", false
-		}
-		return strings.TrimRight(string(data), "\r\n"), true
 	}
 
 	value, ok := resolve(envDatabaseURL, true)
@@ -285,13 +332,51 @@ func Parse(environ []string, readFile func(string) ([]byte, error)) (Config, []s
 		}
 	}
 
-	for name := range unknown {
-		warnings = append(warnings, "unknown setting "+name)
+	warnings = env.warnings(warnings...)
+	if len(env.problems) > 0 {
+		return cfg, warnings, &ConfigError{Problems: env.problems}
 	}
-	slices.Sort(warnings)
+	return cfg, warnings, nil
+}
 
-	if len(problems) > 0 {
-		return cfg, warnings, &ConfigError{Problems: problems}
+// ParseMigrate builds the migrate command configuration from an environment
+// slice and file reader. It validates only the settings migrate uses: the
+// database URL (SCYTALE_MIGRATE_DATABASE_URL when set, otherwise
+// SCYTALE_DATABASE_URL) and SCYTALE_LOG_LEVEL.
+func ParseMigrate(environ []string, readFile func(string) ([]byte, error)) (MigrateConfig, []string, error) {
+	env := readEnvironment(environ, readFile)
+	cfg := MigrateConfig{LogLevel: parseLogLevel(defaultLogLevel)}
+	var warnings []string
+
+	databaseSetting := envDatabaseURL
+	if present(env.values, envMigrateDatabaseURL) || present(env.values, envMigrateDatabaseURL+fileSuffix) {
+		databaseSetting = envMigrateDatabaseURL
+	}
+	if value, ok := env.resolve(databaseSetting, true); ok {
+		cfg.DatabaseURL = redact.New(value)
+		if strings.TrimSpace(value) == "" {
+			env.addProblem("%s is required", databaseSetting)
+		} else if parsed, valid := parseDatabaseConfig(value); !valid {
+			env.addProblem("%s: must be a valid PostgreSQL connection URL", databaseSetting)
+		} else if warning := databaseURLWarning(databaseSetting, parsed); warning != "" {
+			warnings = append(warnings, warning)
+		}
+	} else if !present(env.values, databaseSetting) && !present(env.values, databaseSetting+fileSuffix) {
+		env.addProblem("%s or %s is required", envMigrateDatabaseURL, envDatabaseURL)
+	}
+
+	if value, ok := env.resolve(envLogLevel, false); ok {
+		level, valid := parseLogLevelStrict(value)
+		if !valid {
+			env.addProblem("%s: must be debug, info, warn or error", envLogLevel)
+		} else {
+			cfg.LogLevel = level
+		}
+	}
+
+	warnings = env.warnings(warnings...)
+	if len(env.problems) > 0 {
+		return cfg, warnings, &ConfigError{Problems: env.problems}
 	}
 	return cfg, warnings, nil
 }
