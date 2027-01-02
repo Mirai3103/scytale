@@ -31,6 +31,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/keyring/aad"
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
+	"github.com/Mirai3103/scytale/internal/testaudit"
 	"github.com/Mirai3103/scytale/internal/testdb"
 	"github.com/Mirai3103/scytale/internal/testleak"
 	"github.com/Mirai3103/scytale/web"
@@ -213,6 +214,9 @@ func TestApplyStartupWithAutoMigrateOffRefusesOldSchema(t *testing.T) {
 		return nil
 	}, func(context.Context) error {
 		t.Error("ensure System DEK called with auto-migrate off on an old schema")
+		return nil
+	}, func(context.Context) error {
+		t.Error("audit startup called with auto-migrate off on an old schema")
 		return nil
 	})
 	if err == nil {
@@ -484,10 +488,11 @@ func newLocalListener(t *testing.T) net.Listener {
 
 // binaryLogEntry is one JSON log line from the built server.
 type binaryLogEntry struct {
-	Msg     string `json:"msg"`
-	Address string `json:"address"`
-	Error   string `json:"error"`
-	Warning string `json:"warning"`
+	Msg                string `json:"msg"`
+	Address            string `json:"address"`
+	Error              string `json:"error"`
+	Warning            string `json:"warning"`
+	AuditRetentionDays *int   `json:"audit_retention_days"`
 }
 
 type runningServer struct {
@@ -759,7 +764,7 @@ func databaseBeforeSchemaRelease(t *testing.T) string {
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate database: %v", err)
 	}
-	for _, table := range []string{"schema_release", "deks"} {
+	for _, table := range []string{"schema_release", "deks", "audit_log"} {
 		if _, err := pool.Exec(ctx, `DROP TABLE `+table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -1478,7 +1483,6 @@ func TestBinaryMigrateCommand(t *testing.T) {
 		databaseURL := testdb.EmptyURL(t)
 		code, _, stderr := runBinary(t, bin, []string{"migrate"}, cleanEnv(
 			"SCYTALE_MIGRATE_DATABASE_URL="+databaseURL,
-			"SCYTALE_DATABASE_URL=not-a-valid-url",
 			"SCYTALE_PUBLIC_URL=not-a-url",
 			"SCYTALE_AUTO_MIGRATE=maybe",
 			"SCYTALE_AUDIT_RETENTION_DAYS=nonsense",
@@ -1522,7 +1526,6 @@ func TestBinaryMigrateCommand(t *testing.T) {
 		}
 		code, _, stderr := runBinary(t, bin, []string{"migrate"}, cleanEnv(
 			"SCYTALE_MIGRATE_DATABASE_URL_FILE="+path,
-			"SCYTALE_DATABASE_URL=not-a-valid-url",
 		))
 		if code != 0 {
 			t.Fatalf("migrate exit = %d, want 0; logs: %s", code, stderr)
@@ -2072,4 +2075,5 @@ func TestBinaryPlantedKeyMaterialNeverAppearsInLogsOrResponses(t *testing.T) {
 	if strings.Contains(logs, hex.EncodeToString(wrapped)) {
 		t.Error("server logs contain the wrapped DEK envelope")
 	}
+	testaudit.CheckLeaks(t, checker, testaudit.Rows(t, pool))
 }

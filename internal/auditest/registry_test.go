@@ -1,0 +1,204 @@
+package auditest_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"strings"
+	"testing"
+
+	"github.com/Mirai3103/scytale/internal/audit"
+	"github.com/Mirai3103/scytale/internal/auditest"
+	"github.com/Mirai3103/scytale/internal/postgres"
+	"github.com/Mirai3103/scytale/internal/testaudit"
+	"github.com/Mirai3103/scytale/internal/testdb"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const setupUserID = "0192f3a4-5b6c-7d8e-9f00-112233445566"
+
+func openPool(t *testing.T, databaseURL string) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	pool, err := postgres.Open(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("open test pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping test database: %v", err)
+	}
+	return pool
+}
+
+// runRegisteredCase runs one registered failure case: Setup first (with Audit
+// Event inserts still working), then ForceInsertFailure, then Run must fail
+// and Verify must confirm the rollback. It returns an error instead of calling
+// t.Fatal so tests can prove that setup errors and false passes are rejected.
+func runRegisteredCase(t *testing.T, eventType audit.EventType, entry auditest.Entry) error {
+	t.Helper()
+	ctx := context.Background()
+	databaseURL := testdb.URL(t)
+	pool := openPool(t, databaseURL)
+	env := auditest.Env{T: t, Pool: pool, DatabaseURL: databaseURL}
+	// The server ensures current and future partitions during startup; do the
+	// same before Setup so setup producers can write Audit Events.
+	if err := audit.New(pool, audit.Options{}).EnsurePartitions(ctx); err != nil {
+		return fmt.Errorf("ensure partitions for %s: %w", eventType, err)
+	}
+	if entry.Setup != nil {
+		if err := entry.Setup(ctx, env); err != nil {
+			return fmt.Errorf("setup for %s failed before Audit Event inserts were forced to fail: %w", eventType, err)
+		}
+	}
+	auditest.ForceInsertFailure(t, pool)
+	if err := entry.Run(ctx, env); err == nil {
+		return fmt.Errorf("%s: change succeeded although the audit insert was forced to fail; want the change to fail closed", eventType)
+	}
+	if err := entry.Verify(ctx, env); err != nil {
+		return fmt.Errorf("%s: verify rollback: %w", eventType, err)
+	}
+	return nil
+}
+
+func TestAuditedChangeFailureSuiteRollsBackEveryRegisteredChange(t *testing.T) {
+	registeredCases := 0
+	for eventType, entry := range auditest.Registry {
+		if entry.Pending {
+			continue
+		}
+		registeredCases++
+		t.Run(string(eventType), func(t *testing.T) {
+			if err := runRegisteredCase(t, eventType, entry); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if registeredCases == 0 {
+		t.Fatal("no audited change has a registered failure case")
+	}
+}
+
+func TestAuditedChangeFailureSuiteRunsSetupBeforeArmingInsertFailure(t *testing.T) {
+	var setupRows int
+	entry := auditest.Entry{
+		Setup: func(ctx context.Context, env auditest.Env) error {
+			svc := audit.New(env.Pool, audit.Options{})
+			tx, err := env.Pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			event := audit.UserLogout{Snapshot: audit.Snapshot{
+				Outcome:    audit.OutcomeSuccess,
+				Scope:      audit.Scope{Kind: audit.ScopeInstance},
+				Actor:      audit.Actor{Kind: audit.ActorUser, ID: setupUserID, Name: "ada@example.com"},
+				Target:     audit.Target{ID: setupUserID, Name: "ada@example.com"},
+				Credential: audit.CredentialWebSession,
+			}}
+			if err := svc.WriteChange(ctx, tx, event); err != nil {
+				return fmt.Errorf("setup could not write an Audit Event: %w", err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return err
+			}
+			setupRows = len(testaudit.Rows(env.T, env.Pool))
+			return nil
+		},
+		Run: func(context.Context, auditest.Env) error {
+			return errors.New("change failed because the audit insert failed")
+		},
+		Verify: func(ctx context.Context, env auditest.Env) error {
+			if rows := testaudit.Rows(env.T, env.Pool); len(rows) != setupRows {
+				return fmt.Errorf("audit rows after failed change = %d, want the %d setup rows", len(rows), setupRows)
+			}
+			return nil
+		},
+	}
+	if err := runRegisteredCase(t, audit.TypeUserLogout, entry); err != nil {
+		t.Fatal(err)
+	}
+	if setupRows != 1 {
+		t.Fatalf("setup wrote %d Audit Events, want 1", setupRows)
+	}
+}
+
+func TestAuditedChangeFailureSuiteSetupErrorFailsInsteadOfCountingAsRollback(t *testing.T) {
+	setupErr := errors.New("setup failed")
+	runCalled := false
+	verifyCalled := false
+	entry := auditest.Entry{
+		Setup: func(context.Context, auditest.Env) error { return setupErr },
+		Run: func(context.Context, auditest.Env) error {
+			runCalled = true
+			return errors.New("change failed")
+		},
+		Verify: func(context.Context, auditest.Env) error {
+			verifyCalled = true
+			return nil
+		},
+	}
+	err := runRegisteredCase(t, audit.TypeUserLogout, entry)
+	if !errors.Is(err, setupErr) {
+		t.Fatalf("runRegisteredCase() error = %v, want the setup error", err)
+	}
+	if !strings.Contains(err.Error(), "setup") {
+		t.Errorf("runRegisteredCase() error = %q, want it to name the setup failure", err)
+	}
+	if runCalled {
+		t.Error("Run was called after Setup failed; a setup failure must not be counted as a rolled-back change")
+	}
+	if verifyCalled {
+		t.Error("Verify was called after Setup failed")
+	}
+}
+
+func TestAuditedChangeRegistryCoversTheCatalog(t *testing.T) {
+	if err := auditest.CheckRegistry(auditest.Registry); err != nil {
+		t.Fatalf("CheckRegistry(Registry) = %v, want nil", err)
+	}
+
+	changeTypes := audit.ChangeEventTypes()
+	if len(changeTypes) == 0 {
+		t.Fatal("ChangeEventTypes() returned no change events")
+	}
+	entry, ok := auditest.Registry[audit.TypeAuditPartitionDropped]
+	if !ok || entry.Pending || entry.Run == nil || entry.Verify == nil {
+		t.Fatalf("audit_log.partition_dropped has no real failure case: %+v", entry)
+	}
+
+	// The guard enumerates the catalog rather than a hard-coded list: removing
+	// any catalog change event's entry must be reported by name.
+	for _, eventType := range changeTypes {
+		missing := maps.Clone(auditest.Registry)
+		delete(missing, eventType)
+		err := auditest.CheckRegistry(missing)
+		if err == nil || !strings.Contains(err.Error(), string(eventType)) {
+			t.Errorf("CheckRegistry() without %s = %v, want an error naming the event", eventType, err)
+		}
+	}
+
+	extra := maps.Clone(auditest.Registry)
+	extra[audit.EventType("unknown.event")] = auditest.Entry{Pending: true, Reason: "not a catalog event"}
+	if err := auditest.CheckRegistry(extra); err == nil || !strings.Contains(err.Error(), "unknown.event") {
+		t.Errorf("CheckRegistry() with an unknown event = %v, want an error naming it", err)
+	}
+
+	pendingWithoutReason := maps.Clone(auditest.Registry)
+	pendingWithoutReason[audit.TypeUserLogout] = auditest.Entry{Pending: true}
+	if err := auditest.CheckRegistry(pendingWithoutReason); err == nil || !strings.Contains(err.Error(), string(audit.TypeUserLogout)) {
+		t.Errorf("CheckRegistry() with a pending entry without a reason = %v, want an error naming the event", err)
+	}
+
+	pendingWithCase := maps.Clone(auditest.Registry)
+	pendingWithCase[audit.TypeUserLogout] = auditest.Entry{
+		Pending: true,
+		Reason:  "not ready",
+		Setup:   func(context.Context, auditest.Env) error { return nil },
+	}
+
+	if err := auditest.CheckRegistry(pendingWithCase); err == nil || !strings.Contains(err.Error(), string(audit.TypeUserLogout)) {
+		t.Errorf("CheckRegistry() with a pending entry carrying Setup = %v, want an error naming the event", err)
+	}
+}

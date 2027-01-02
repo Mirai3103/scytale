@@ -5,8 +5,34 @@
 package db
 
 import (
+	"net/netip"
+
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+type AuditLog struct {
+	ID              pgtype.UUID
+	OccurredAt      pgtype.Timestamptz
+	EventType       string
+	Outcome         string
+	Scope           string
+	OrganizationID  pgtype.UUID
+	ProjectID       pgtype.UUID
+	RequestID       pgtype.Text
+	ActorKind       string
+	ActorID         pgtype.UUID
+	ActorName       pgtype.Text
+	TargetID        pgtype.UUID
+	TargetName      pgtype.Text
+	EnvironmentName pgtype.Text
+	FolderPath      pgtype.Text
+	ClientIp        *netip.Addr
+	UserAgent       pgtype.Text
+	CredentialType  pgtype.Text
+	RepeatCount     int32
+	CollapsedMinute pgtype.Timestamptz
+	Payload         []byte
+}
 
 type Dek struct {
 	ID         pgtype.UUID

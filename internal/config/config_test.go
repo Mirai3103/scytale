@@ -255,13 +255,11 @@ func TestParseMigrateUsesDatabaseURLAndLogLevelOnly(t *testing.T) {
 func TestParseMigratePrefersMigrateDatabaseURLAndIgnoresServerSettings(t *testing.T) {
 	const migrateDB = "postgres://migrator:secret@localhost:5432/scytale?sslmode=disable" //nolint:gosec // test fixture, not a real credential
 	cfg, warnings, err := parseMigrate(t, []string{
-		"SCYTALE_DATABASE_URL=not-a-url",
 		"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
 		"SCYTALE_PUBLIC_URL=not-a-url",
 		"SCYTALE_AUTO_MIGRATE=maybe",
 		"SCYTALE_AUDIT_RETENTION_DAYS=nonsense",
 		"SCYTALE_COOKIE_SECURE=maybe",
-		"SCYTALE_DATABASE_URL_FILE=/does/not/exist",
 	})
 	if err != nil {
 		t.Fatalf("ParseMigrate() error = %v", err)
@@ -269,9 +267,128 @@ func TestParseMigratePrefersMigrateDatabaseURLAndIgnoresServerSettings(t *testin
 	if cfg.DatabaseURL.Reveal() != migrateDB {
 		t.Errorf("DatabaseURL = %q, want the migrate URL", cfg.DatabaseURL.Reveal())
 	}
+	if cfg.ServerRole != "" {
+		t.Errorf("ServerRole = %q, want empty when SCYTALE_DATABASE_URL is unset", cfg.ServerRole)
+	}
 	if len(warnings) != 0 {
 		t.Errorf("warnings = %v, want none", warnings)
 	}
+}
+
+func TestParseMigrateLearnsServerRoleFromDatabaseURL(t *testing.T) {
+	const (
+		migrateDB = "postgres://migrator:secret@localhost:5432/scytale?sslmode=disable" //nolint:gosec // test fixture, not a real credential
+		serverDB  = "postgres://app:secret@localhost:5432/scytale?sslmode=disable"      //nolint:gosec // test fixture, not a real credential
+	)
+	t.Run("separate migrate URL", func(t *testing.T) {
+		cfg, warnings, err := parseMigrate(t, []string{
+			"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+			"SCYTALE_DATABASE_URL=" + serverDB,
+		})
+		if err != nil {
+			t.Fatalf("ParseMigrate() error = %v", err)
+		}
+		if cfg.DatabaseURL.Reveal() != migrateDB {
+			t.Errorf("DatabaseURL = %q, want the migrate URL", cfg.DatabaseURL.Reveal())
+		}
+		if cfg.ServerRole != "app" {
+			t.Errorf("ServerRole = %q, want app from SCYTALE_DATABASE_URL", cfg.ServerRole)
+		}
+		if len(warnings) != 0 {
+			t.Errorf("warnings = %v, want none", warnings)
+		}
+	})
+
+	t.Run("fallback URL is also the server role", func(t *testing.T) {
+		cfg, _, err := parseMigrate(t, []string{"SCYTALE_DATABASE_URL=" + serverDB})
+		if err != nil {
+			t.Fatalf("ParseMigrate() error = %v", err)
+		}
+		if cfg.ServerRole != "app" {
+			t.Errorf("ServerRole = %q, want app", cfg.ServerRole)
+		}
+	})
+
+	t.Run("user query parameter names the server role", func(t *testing.T) {
+		for _, serverURL := range []string{
+			"postgres://db.example.com:5432/scytale?user=app&sslmode=verify-full",
+			"postgresql://db.example.com:5432/scytale?user=app&sslmode=disable",
+		} {
+			cfg, warnings, err := parseMigrate(t, []string{
+				"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+				"SCYTALE_DATABASE_URL=" + serverURL,
+			})
+			if err != nil {
+				t.Fatalf("ParseMigrate(%s) error = %v", serverURL, err)
+			}
+			if cfg.ServerRole != "app" {
+				t.Errorf("ServerRole = %q, want app from the user query parameter", cfg.ServerRole)
+			}
+			if len(warnings) != 0 {
+				t.Errorf("warnings = %v, want none", warnings)
+			}
+		}
+	})
+
+	t.Run("server URL without an explicit user role is rejected", func(t *testing.T) {
+		_, _, err := parseMigrate(t, []string{
+			"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+			"SCYTALE_DATABASE_URL=postgres://localhost:5432/scytale?sslmode=disable&application_name=" + secret,
+		})
+		if err == nil {
+			t.Fatal("ParseMigrate() error = nil, want an explicit user role error for SCYTALE_DATABASE_URL")
+		}
+		if !strings.Contains(err.Error(), "SCYTALE_DATABASE_URL") || !strings.Contains(err.Error(), "user role") {
+			t.Errorf("error %q does not name SCYTALE_DATABASE_URL needing an explicit user role", err)
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "localhost") {
+			t.Errorf("error %q leaks a setting value", err)
+		}
+	})
+
+	t.Run("no connection warning for the unused server URL", func(t *testing.T) {
+		cfg, warnings, err := parseMigrate(t, []string{
+			"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+			"SCYTALE_DATABASE_URL=postgres://app:secret@db.example.com:5432/scytale?sslmode=disable",
+		})
+		if err != nil {
+			t.Fatalf("ParseMigrate() error = %v", err)
+		}
+		if cfg.ServerRole != "app" {
+			t.Errorf("ServerRole = %q, want app", cfg.ServerRole)
+		}
+		for _, warning := range warnings {
+			if strings.Contains(warning, "SCYTALE_DATABASE_URL") {
+				t.Errorf("warnings = %v, want no connection warning for the URL migrate never connects to", warnings)
+			}
+		}
+	})
+
+	t.Run("migrate URL alone performs no ownership transfer", func(t *testing.T) {
+		cfg, _, err := parseMigrate(t, []string{"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB})
+		if err != nil {
+			t.Fatalf("ParseMigrate() error = %v", err)
+		}
+		if cfg.ServerRole != "" {
+			t.Errorf("ServerRole = %q, want empty when SCYTALE_DATABASE_URL is unset", cfg.ServerRole)
+		}
+	})
+
+	t.Run("configured but invalid server URL is reported without values", func(t *testing.T) {
+		_, _, err := parseMigrate(t, []string{
+			"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+			"SCYTALE_DATABASE_URL=postgres://user:" + secret + "@localhost:5432/db?pool_max_conns=nope",
+		})
+		if err == nil {
+			t.Fatal("ParseMigrate() error = nil, want invalid SCYTALE_DATABASE_URL error")
+		}
+		if !strings.Contains(err.Error(), "SCYTALE_DATABASE_URL") {
+			t.Errorf("error %q does not name SCYTALE_DATABASE_URL", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error %q leaks a setting value", err)
+		}
+	})
 }
 
 func TestParseMigrateAcceptsFileVariants(t *testing.T) {

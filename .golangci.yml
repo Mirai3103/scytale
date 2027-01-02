@@ -92,6 +92,28 @@ linters:
               desc: "keyring must not import other domain modules"
             - pkg: "github.com/Mirai3103/scytale/internal/vault"
               desc: "keyring must not import other domain modules"
+        audit-is-domain:
+          list-mode: lax
+          files:
+            - "**/internal/audit/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/Mirai3103/scytale/internal/config"
+              desc: "audit must not import host configuration"
+            - pkg: "github.com/Mirai3103/scytale/internal/httpapi"
+              desc: "audit must not import the HTTP layer"
+            - pkg: "github.com/Mirai3103/scytale/internal/postgres"
+              desc: "audit takes pgx types directly and must not import infrastructure modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/authz"
+              desc: "audit must not import other domain modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/identity"
+              desc: "audit must not import other domain modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/keyring"
+              desc: "audit must not import other domain modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/tenancy"
+              desc: "audit must not import other domain modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/vault"
+              desc: "audit must not import other domain modules"
     forbidigo:
       analyze-types: true
       forbid:

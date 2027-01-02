@@ -33,6 +33,8 @@ export type ScytaleServer = {
   baseURL: string;
   /** All server log lines emitted so far, in order. */
   logs: () => string;
+  /** Every Audit Event row across partitions as JSON text, for leak scanning. */
+  auditRows: () => Promise<string[]>;
   stop: () => Promise<void>;
 };
 
@@ -160,6 +162,18 @@ async function startServer(databaseURL: string): Promise<ScytaleServer> {
   return {
     baseURL: `http://${listenAddress}`,
     logs: () => lines.join("\n"),
+    auditRows: async () => {
+      const client = new Client({ connectionString: databaseURL });
+      await client.connect();
+      try {
+        const result = await client.query(
+          "SELECT row_to_json(a)::text AS row FROM audit_log a ORDER BY a.occurred_at, a.id",
+        );
+        return result.rows.map((entry: { row: string }) => entry.row);
+      } finally {
+        await client.end();
+      }
+    },
     stop: async () => {
       if (child.exitCode !== null) {
         return;
@@ -333,6 +347,7 @@ export const test = base.extend<Fixtures>({
       expect(cspViolations, "CSP violations").toEqual([]);
 
       leakCollector.record("server logs", scytaleServer.logs());
+      leakCollector.record("audit event rows", (await scytaleServer.auditRows()).join("\n"));
       for (const surface of leakCollector.surfaces) {
         const hit = findMarker(surface.text, markers);
         expect(hit, `${surface.name} contains planted ${hit}`).toBe("");
