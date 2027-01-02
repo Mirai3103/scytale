@@ -31,6 +31,9 @@ import (
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/audit"
+	"github.com/Mirai3103/scytale/internal/identity"
+	"github.com/Mirai3103/scytale/internal/redact"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/Mirai3103/scytale/internal/testaudit"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -72,12 +75,12 @@ var Registry = map[audit.EventType]Entry{
 		Verify: verifyPartitionDroppedRolledBack,
 	},
 	audit.TypeInstanceBootstrapped: {
-		Pending: true,
-		Reason:  "producer arrives with Instance bootstrap (identity)",
+		Run:    runInstanceBootstrapped,
+		Verify: verifyInstanceBootstrappedRolledBack,
 	},
 	audit.TypeOrganizationCreated: {
-		Pending: true,
-		Reason:  "producer arrives with Instance bootstrap (tenancy)",
+		Run:    runOrganizationCreated,
+		Verify: verifyOrganizationCreatedRolledBack,
 	},
 	audit.TypeUserLogin: {
 		Pending: true,
@@ -163,6 +166,85 @@ func ForceInsertFailure(t *testing.T, pool *pgxpool.Pool) {
 			t.Fatalf("install forced audit insert failure: %v", err)
 		}
 	}
+}
+
+// bootstrapAuditService returns the audit Service the producers write through.
+// The failure suite forces every Audit Event insert to fail after Setup, so the
+// producer's transaction must roll back.
+func bootstrapAuditService(env Env) *audit.Service {
+	return audit.New(env.Pool, audit.Options{})
+}
+
+// runInstanceBootstrapped runs the real Instance bootstrap, which claims the
+// Instance, creates the User, Organization, Membership and both Audit Events
+// in one transaction.
+func runInstanceBootstrapped(ctx context.Context, env Env) error {
+	auditService := bootstrapAuditService(env)
+	service := identity.New(env.Pool, identity.Options{Audit: auditService})
+	_, err := service.Bootstrap(ctx, identity.BootstrapInput{
+		Name:             "Ada Lovelace",
+		Email:            "ada@example.com",
+		Password:         redact.New("bootstrap password 1"),
+		OrganizationName: "Acme Corp",
+		Actor:            audit.Actor{Kind: audit.ActorServerOperator},
+	})
+	return err
+}
+
+func verifyInstanceBootstrappedRolledBack(ctx context.Context, env Env) error {
+	var initializedIsNull bool
+	if err := env.Pool.QueryRow(ctx, `SELECT initialized_at IS NULL FROM instance`).Scan(&initializedIsNull); err != nil {
+		return fmt.Errorf("read Instance state: %w", err)
+	}
+	if !initializedIsNull {
+		return errors.New("the Instance stayed claimed although the audit insert failed")
+	}
+	return requireEmptyBootstrapTables(ctx, env)
+}
+
+// runOrganizationCreated runs the real Organization creation producer inside a
+// transaction; the audit insert for organization.created is forced to fail.
+func runOrganizationCreated(ctx context.Context, env Env) error {
+	auditService := bootstrapAuditService(env)
+	service := tenancy.New(env.Pool, tenancy.Options{Audit: auditService})
+	tx, err := env.Pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin organization transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = service.CreateOrganization(ctx, tx, tenancy.CreateOrganizationInput{
+		Name:  "Acme Corp",
+		Actor: audit.Actor{Kind: audit.ActorServerOperator},
+	})
+	return err
+}
+
+func verifyOrganizationCreatedRolledBack(ctx context.Context, env Env) error {
+	return requireEmptyBootstrapTables(ctx, env)
+}
+
+// requireEmptyBootstrapTables checks that bootstrap and Organization creation
+// left no rows behind after a failed Audit Event insert.
+func requireEmptyBootstrapTables(ctx context.Context, env Env) error {
+	for _, table := range []string{
+		"users",
+		"organizations",
+		"organization_roles",
+		"organization_memberships",
+		"organization_membership_roles",
+	} {
+		var count int
+		if err := env.Pool.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&count); err != nil {
+			return fmt.Errorf("count %s: %w", table, err)
+		}
+		if count != 0 {
+			return fmt.Errorf("%s has %d rows after the failed audit insert; the change did not roll back", table, count)
+		}
+	}
+	if rows := testaudit.Rows(env.T, env.Pool); len(rows) != 0 {
+		return fmt.Errorf("found %d audit events after a failed audit insert, want 0", len(rows))
+	}
+	return nil
 }
 
 func runPartitionDropped(ctx context.Context, env Env) error {

@@ -7,7 +7,23 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const claimInstance = `-- name: ClaimInstance :one
+UPDATE instance
+SET initialized_at = now()
+WHERE initialized_at IS NULL
+RETURNING id
+`
+
+func (q *Queries) ClaimInstance(ctx context.Context) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, claimInstance)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
 
 const instanceInitialized = `-- name: InstanceInitialized :one
 SELECT (initialized_at IS NOT NULL)::boolean AS initialized

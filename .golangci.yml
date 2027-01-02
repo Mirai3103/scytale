@@ -70,6 +70,30 @@ linters:
               desc: "identity must not import host configuration"
             - pkg: "github.com/Mirai3103/scytale/internal/httpapi"
               desc: "identity must not import the HTTP layer"
+            - pkg: "github.com/Mirai3103/scytale/internal/postgres"
+              desc: "identity must not import infrastructure modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/keyring"
+              desc: "identity must not import other domain modules except tenancy and audit"
+            - pkg: "github.com/Mirai3103/scytale/internal/vault"
+              desc: "identity must not import other domain modules except tenancy and audit"
+        tenancy-is-domain:
+          list-mode: lax
+          files:
+            - "**/internal/tenancy/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/Mirai3103/scytale/internal/config"
+              desc: "tenancy must not import host configuration"
+            - pkg: "github.com/Mirai3103/scytale/internal/httpapi"
+              desc: "tenancy must not import the HTTP layer"
+            - pkg: "github.com/Mirai3103/scytale/internal/postgres"
+              desc: "tenancy must not import infrastructure modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/keyring"
+              desc: "tenancy must not import other domain modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/identity"
+              desc: "tenancy must not import other domain modules"
+            - pkg: "github.com/Mirai3103/scytale/internal/vault"
+              desc: "tenancy must not import other domain modules"
         keyring-is-domain:
           list-mode: lax
           files:

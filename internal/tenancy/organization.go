@@ -1,0 +1,152 @@
+package tenancy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/Mirai3103/scytale/internal/audit"
+	"github.com/Mirai3103/scytale/internal/tenancy/internal/db"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// Organization is a newly created tenant.
+type Organization struct {
+	ID   string
+	Slug string
+	Name string
+}
+
+// CreateOrganizationInput describes one Organization to create.
+type CreateOrganizationInput struct {
+	Name  string
+	Actor audit.Actor
+}
+
+// CreateOrganization inserts the Organization and its built-in Roles inside tx
+// and writes organization.created with the given Audit Actor. The caller owns
+// the transaction; any failure leaves nothing committed.
+func (s *Service) CreateOrganization(ctx context.Context, tx pgx.Tx, in CreateOrganizationInput) (Organization, error) {
+	if tx == nil {
+		return Organization{}, errors.New("tenancy: CreateOrganization requires a transaction")
+	}
+	if s.audit == nil {
+		return Organization{}, errors.New("tenancy: CreateOrganization requires an audit service")
+	}
+	if err := ValidateOrganizationName(in.Name); err != nil {
+		return Organization{}, err
+	}
+	queries := db.New(tx)
+	orgID, err := uuid.NewV7()
+	if err != nil {
+		return Organization{}, fmt.Errorf("generate organization identifier: %w", err)
+	}
+	slug := DeriveSlug(in.Name)
+	if err := queries.InsertOrganization(ctx, db.InsertOrganizationParams{
+		ID:   pgtype.UUID{Bytes: orgID, Valid: true},
+		Slug: slug,
+		Name: in.Name,
+	}); err != nil {
+		return Organization{}, fmt.Errorf("insert organization: %w", err)
+	}
+	for _, role := range builtInRoles {
+		roleID, err := uuid.NewV7()
+		if err != nil {
+			return Organization{}, fmt.Errorf("generate organization role identifier: %w", err)
+		}
+		if err := queries.InsertOrganizationRole(ctx, db.InsertOrganizationRoleParams{
+			ID:             pgtype.UUID{Bytes: roleID, Valid: true},
+			OrganizationID: pgtype.UUID{Bytes: orgID, Valid: true},
+			Slug:           role.slug,
+			Name:           role.name,
+			BuiltIn:        true,
+		}); err != nil {
+			return Organization{}, fmt.Errorf("insert built-in organization role: %w", err)
+		}
+	}
+	event := audit.OrganizationCreated{
+		Snapshot: audit.Snapshot{
+			Outcome: audit.OutcomeSuccess,
+			Scope:   audit.Scope{Kind: audit.ScopeInstance},
+			Actor:   in.Actor,
+			Target:  audit.Target{ID: orgID.String(), Name: in.Name},
+		},
+		Slug: slug,
+	}
+	if err := s.audit.WriteChange(ctx, tx, event); err != nil {
+		return Organization{}, err
+	}
+	return Organization{ID: orgID.String(), Slug: slug, Name: in.Name}, nil
+}
+
+// AddMemberInput describes one Organization Membership to create.
+type AddMemberInput struct {
+	OrganizationID string
+	UserID         string
+	RoleSlugs      []string
+}
+
+// AddMember creates a Membership for UserID in OrganizationID and links each
+// RoleSlugs Role of that Organization inside tx. A Membership holds one or
+// more Roles; every Role must belong to the same Organization (the composite
+// foreign keys enforce this in PostgreSQL). It returns the Membership ID.
+func (s *Service) AddMember(ctx context.Context, tx pgx.Tx, in AddMemberInput) (string, error) {
+	if tx == nil {
+		return "", errors.New("tenancy: AddMember requires a transaction")
+	}
+	if len(in.RoleSlugs) == 0 {
+		return "", ErrMembershipRolesRequired
+	}
+	orgID, err := uuid.Parse(in.OrganizationID)
+	if err != nil {
+		return "", errors.New("organization ID must be a UUID")
+	}
+	userID, err := uuid.Parse(in.UserID)
+	if err != nil {
+		return "", errors.New("user ID must be a UUID")
+	}
+	queries := db.New(tx)
+	roleIDs := make([]pgtype.UUID, 0, len(in.RoleSlugs))
+	seen := make(map[string]struct{}, len(in.RoleSlugs))
+	for _, slug := range in.RoleSlugs {
+		if _, duplicate := seen[slug]; duplicate {
+			continue
+		}
+		seen[slug] = struct{}{}
+		roleID, err := queries.GetOrganizationRoleBySlug(ctx, db.GetOrganizationRoleBySlugParams{
+			OrganizationID: pgtype.UUID{Bytes: orgID, Valid: true},
+			Slug:           slug,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return "", ErrRoleNotFound
+			}
+			return "", fmt.Errorf("read organization role: %w", err)
+		}
+		roleIDs = append(roleIDs, roleID)
+	}
+	membershipID, err := uuid.NewV7()
+	if err != nil {
+		return "", fmt.Errorf("generate membership identifier: %w", err)
+	}
+	membershipUUID := pgtype.UUID{Bytes: membershipID, Valid: true}
+	if err := queries.InsertOrganizationMembership(ctx, db.InsertOrganizationMembershipParams{
+		ID:             membershipUUID,
+		OrganizationID: pgtype.UUID{Bytes: orgID, Valid: true},
+		UserID:         pgtype.UUID{Bytes: userID, Valid: true},
+	}); err != nil {
+		return "", fmt.Errorf("insert organization membership: %w", err)
+	}
+	for _, roleID := range roleIDs {
+		if err := queries.InsertOrganizationMembershipRole(ctx, db.InsertOrganizationMembershipRoleParams{
+			OrganizationID: pgtype.UUID{Bytes: orgID, Valid: true},
+			MembershipID:   membershipUUID,
+			RoleID:         roleID,
+		}); err != nil {
+			return "", fmt.Errorf("link membership role: %w", err)
+		}
+	}
+	return membershipID.String(), nil
+}

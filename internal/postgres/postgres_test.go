@@ -230,7 +230,7 @@ func databaseBeforeSchemaReleaseForTest(t *testing.T) string {
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatalf("Migrate() error = %v", err)
 	}
-	for _, table := range []string{"schema_release", "deks", "audit_log"} {
+	for _, table := range []string{"schema_release", "deks", "audit_log", "organization_membership_roles", "organization_memberships", "organization_roles", "organizations", "users"} {
 		if _, err := pool.Exec(ctx, `DROP TABLE `+table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}

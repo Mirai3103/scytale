@@ -24,3 +24,11 @@ sql:
         package: db
         out: internal/audit/internal/db
         sql_package: pgx/v5
+  - engine: postgresql
+    schema: internal/postgres/migrations
+    queries: internal/tenancy/internal/queries
+    gen:
+      go:
+        package: db
+        out: internal/tenancy/internal/db
+        sql_package: pgx/v5
