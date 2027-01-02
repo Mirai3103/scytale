@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { test as base, expect } from "@playwright/test";
+import { test as base, expect, type Page } from "@playwright/test";
 import { Client } from "pg";
 import { findMarker, type LeakMarkers, newLeakMarkers } from "../src/test/leak";
 import { expectAccessible } from "./quality";
@@ -35,8 +35,80 @@ export type ScytaleServer = {
   logs: () => string;
   /** Every Audit Event row across partitions as JSON text, for leak scanning. */
   auditRows: () => Promise<string[]>;
+  /** Run scytale-server bootstrap against this test's database. */
+  bootstrap: (input: BootstrapInput) => Promise<void>;
   stop: () => Promise<void>;
 };
+
+export type BootstrapInput = {
+  name: string;
+  email: string;
+  organization: string;
+  password: string;
+};
+
+export type Account = {
+  name: string;
+  email: string;
+  password: string;
+};
+
+async function runBootstrap(
+  binary: string,
+  databaseURL: string,
+  input: BootstrapInput,
+): Promise<void> {
+  const child = spawn(
+    binary,
+    [
+      "bootstrap",
+      "--name",
+      input.name,
+      "--email",
+      input.email,
+      "--organization",
+      input.organization,
+    ],
+    {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        SCYTALE_DATABASE_URL: databaseURL,
+        SCYTALE_BOOTSTRAP_PASSWORD: input.password,
+        SCYTALE_LOG_LEVEL: "info",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let output = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    output += chunk.toString("utf8");
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    output += chunk.toString("utf8");
+  });
+  const exit = Promise.withResolvers<number | null>();
+  child.once("exit", (exitCode) => exit.resolve(exitCode));
+  child.once("error", (error) => exit.reject(error));
+  const code = await exit.promise;
+  if (code !== 0) {
+    throw new Error(`scytale-server bootstrap failed (code=${code}): ${output}`);
+  }
+}
+
+/** Sign in through the login form and wait for the signed-in layout. */
+export async function signIn(
+  page: Page,
+  baseURL: string,
+  account: Account,
+  credentials?: { email?: string; password?: string },
+): Promise<void> {
+  await page.goto(`${baseURL}/login`);
+  await page.getByLabel("Email").fill(credentials?.email ?? account.email);
+  await page.getByLabel("Password").fill(credentials?.password ?? account.password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+}
 
 type LogEntry = { msg?: string; address?: string };
 
@@ -174,6 +246,7 @@ async function startServer(databaseURL: string): Promise<ScytaleServer> {
         await client.end();
       }
     },
+    bootstrap: (input) => runBootstrap(binary, databaseURL, input),
     stop: async () => {
       if (child.exitCode !== null) {
         return;
@@ -193,6 +266,7 @@ type Fixtures = {
   markers: LeakMarkers;
   leakCollector: LeakCollector;
   api: ApiClient;
+  account: Account;
   qualityGuard: undefined;
 };
 
@@ -228,6 +302,24 @@ export const test = base.extend<Fixtures>({
       },
     };
     await use(collector);
+  },
+
+  // A bootstrapped User for tests that need a signed-in browser. The password
+  // is the test's password marker, which must never appear in logs, bodies or
+  // audit rows.
+  account: async ({ scytaleServer, markers }, use) => {
+    const account: Account = {
+      name: "Ada Lovelace",
+      email: "ada@example.com",
+      password: markers.password,
+    };
+    await scytaleServer.bootstrap({
+      name: account.name,
+      email: account.email,
+      organization: "Acme Corp",
+      password: account.password,
+    });
+    await use(account);
   },
 
   api: async ({ playwright, scytaleServer, markers, leakCollector }, use) => {

@@ -23,6 +23,31 @@ type staticInstanceState struct {
 	err         error
 }
 
+type staticSessions struct{}
+
+func (staticSessions) Login(context.Context, identity.LoginInput) (identity.LoginResult, error) {
+	return identity.LoginResult{}, identity.ErrInvalidCredentials
+}
+
+func (staticSessions) Logout(context.Context, identity.LogoutInput) error {
+	return nil
+}
+
+func (staticSessions) Authenticate(_ context.Context, token string) (identity.Session, error) {
+	if token == "" {
+		return identity.Session{}, identity.ErrSessionInvalid
+	}
+	return identity.Session{
+		ID: "0192f3a4-5b6c-7d8e-9f00-112233445566",
+		User: identity.User{
+			ID:              "0192f3a4-5b6c-7d8e-9f00-112233445566",
+			Name:            "Test User",
+			Email:           "test@example.com",
+			IsInstanceAdmin: true,
+		},
+	}, nil
+}
+
 func (s staticInstanceState) Initialized(context.Context) (bool, error) {
 	return s.initialized, s.err
 }
@@ -34,7 +59,7 @@ func discardLogger() *slog.Logger {
 func TestHealthEndpointsRevealNoDetailAndFollowReadiness(t *testing.T) {
 	checkErr := errors.New("database unavailable: secret detail")
 	health := httpapi.NewHealth(func(context.Context) error { return checkErr })
-	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
 
 	assertResponse(t, api, "/livez", http.StatusOK)
 	assertResponse(t, api, "/readyz", http.StatusServiceUnavailable)
@@ -57,7 +82,7 @@ func TestReadyzStopsCallingCheckAfterShutdownBegins(t *testing.T) {
 		return nil
 	})
 	health.MarkReady()
-	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
 
 	assertResponse(t, api, "/readyz", http.StatusOK)
 	health.BeginShutdown()
@@ -74,7 +99,7 @@ func TestReadyzPassesBoundedContextToCheck(t *testing.T) {
 		return nil
 	})
 	health.MarkReady()
-	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
 	assertResponse(t, api, "/readyz", http.StatusOK)
 	if !hasDeadline {
 		t.Error("readiness check context had no deadline")
@@ -88,6 +113,7 @@ func TestReadyzLogsFailureCauseButResponseBodyStaysEmpty(t *testing.T) {
 	})
 	health.MarkReady()
 	api := httpapi.New(httpapi.Options{
+		Sessions: staticSessions{},
 		Logger:   logging.New(&buf, slog.LevelWarn),
 		Health:   health,
 		Instance: staticInstanceState{},
@@ -120,7 +146,7 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.New(&buf, slog.LevelInfo)
 	health := httpapi.NewHealth(func(context.Context) error { return nil })
-	api := httpapi.New(httpapi.Options{Logger: logger, Health: health, Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: logger, Health: health, Instance: staticInstanceState{}})
 
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
@@ -171,7 +197,7 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 }
 
 func TestRequestIDIsUniquePerRequest(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
 	seen := make(map[string]struct{})
 	for range 3 {
 		rec := httptest.NewRecorder()
@@ -201,6 +227,7 @@ func TestInstanceStatusReturnsOnlyInitializedAndBootstrapTokenRequired(t *testin
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			api := httpapi.New(httpapi.Options{
+				Sessions:               staticSessions{},
 				Logger:                 discardLogger(),
 				Instance:               staticInstanceState{initialized: tc.initialized},
 				BootstrapTokenRequired: tc.bootstrapNeed,
@@ -239,6 +266,7 @@ func TestInstanceStatusReturnsOnlyInitializedAndBootstrapTokenRequired(t *testin
 
 func TestInstanceStatusMapsTypedDomainErrorTo503(t *testing.T) {
 	api := httpapi.New(httpapi.Options{
+		Sessions: staticSessions{},
 		Logger:   discardLogger(),
 		Instance: staticInstanceState{err: identity.ErrInstanceStateMissing},
 	})
@@ -266,6 +294,7 @@ func TestInstanceStatusMapsTypedDomainErrorTo503(t *testing.T) {
 func TestUnmappedOperationErrorIsLoggedButNotReturned(t *testing.T) {
 	var logs bytes.Buffer
 	api := httpapi.New(httpapi.Options{
+		Sessions: staticSessions{},
 		Logger:   logging.New(&logs, slog.LevelError),
 		Instance: staticInstanceState{err: errors.New("database exploded: secret backend detail")},
 	})

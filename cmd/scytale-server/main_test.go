@@ -27,6 +27,7 @@ import (
 
 	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/httpapi"
+	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/keyring"
 	"github.com/Mirai3103/scytale/internal/keyring/aad"
 	"github.com/Mirai3103/scytale/internal/logging"
@@ -74,6 +75,20 @@ func testConfig(t *testing.T, databaseURL, listenAddr string) config.Config {
 		t.Fatalf("build test config: %v", err)
 	}
 	return cfg
+}
+
+type stubSessions struct{}
+
+func (stubSessions) Login(context.Context, identity.LoginInput) (identity.LoginResult, error) {
+	return identity.LoginResult{}, identity.ErrInvalidCredentials
+}
+
+func (stubSessions) Logout(context.Context, identity.LogoutInput) error {
+	return identity.ErrSessionInvalid
+}
+
+func (stubSessions) Authenticate(context.Context, string) (identity.Session, error) {
+	return identity.Session{}, identity.ErrSessionInvalid
 }
 
 func waitForLog(t *testing.T, buf *lockedBuffer, msg string) map[string]any {
@@ -316,7 +331,7 @@ func TestShutdownDrainsNewRequestsThenFinishesInflight(t *testing.T) {
 		<-releaseSlow
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	mux.Handle("/", httpapi.New(httpapi.Options{Logger: logger, Health: health, Instance: staticInstanceState(false)}))
+	mux.Handle("/", httpapi.New(httpapi.Options{Logger: logger, Health: health, Instance: staticInstanceState(false), Sessions: stubSessions{}}))
 
 	listener := newLocalListener(t)
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
@@ -767,7 +782,7 @@ func databaseBeforeSchemaRelease(t *testing.T) string {
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate database: %v", err)
 	}
-	for _, table := range []string{"schema_release", "deks", "audit_log", "organization_membership_roles", "organization_memberships", "organization_roles", "organizations", "users"} {
+	for _, table := range []string{"schema_release", "deks", "audit_log", "organization_membership_roles", "organization_memberships", "organization_roles", "organizations", "user_sessions", "users"} {
 		if _, err := pool.Exec(ctx, `DROP TABLE `+table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}

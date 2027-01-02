@@ -12,7 +12,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/Mirai3103/scytale/internal/identity"
+	"github.com/Mirai3103/scytale/internal/redact"
 	"github.com/danielgtaylor/huma/v2"
 )
 
@@ -28,7 +31,19 @@ const (
 
 	sessionSecurityScheme = "sessionCookie"
 	bearerSecurityScheme  = "bearerToken"
+
+	secureSessionCookieName = "__Host-scytale_session"
+	plainSessionCookieName  = "scytale_session"
 )
+
+// Sessions is the authentication surface the HTTP API needs from identity.
+// Operations declare their authentication mode; the middleware authenticates
+// before the handler runs and stores the Session in the request context.
+type Sessions interface {
+	Login(ctx context.Context, in identity.LoginInput) (identity.LoginResult, error)
+	Logout(ctx context.Context, in identity.LogoutInput) error
+	Authenticate(ctx context.Context, token string) (identity.Session, error)
+}
 
 // AuthMode declares how an operation authenticates its caller. Every
 // operation must pass one to Register.
@@ -355,6 +370,147 @@ type instanceStatusBody struct {
 
 type instanceStatusOutput struct {
 	Body instanceStatusBody
+}
+
+type loginBody struct {
+	Email    string `json:"email" maxLength:"254" doc:"Email address; matched regardless of case and surrounding spaces."`
+	Password string `json:"password" doc:"Password, never trimmed."`
+}
+
+type loginInput struct {
+	Body loginBody
+}
+
+type userBody struct {
+	ID              string `json:"id" doc:"User ID."`
+	Name            string `json:"name" doc:"Display name."`
+	Email           string `json:"email" doc:"Normalized email address."`
+	IsInstanceAdmin bool   `json:"is_instance_admin" doc:"Whether the User is an Instance Admin."`
+}
+
+func userBodyFrom(user identity.User) userBody {
+	return userBody{
+		ID:              user.ID,
+		Name:            user.Name,
+		Email:           user.Email,
+		IsInstanceAdmin: user.IsInstanceAdmin,
+	}
+}
+
+type loginOutput struct {
+	SetCookie http.Cookie `header:"Set-Cookie"`
+	Body      userBody
+}
+
+type logoutOutput struct {
+	SetCookie http.Cookie `header:"Set-Cookie"`
+}
+
+type usersMeOutput struct {
+	Body userBody
+}
+
+type sessionKey struct{}
+
+func sessionFromContext(ctx context.Context) (identity.Session, bool) {
+	session, ok := ctx.Value(sessionKey{}).(identity.Session)
+	return session, ok
+}
+
+func (a *API) sessionCookieName() string {
+	if a.cookieSecure {
+		return secureSessionCookieName
+	}
+	return plainSessionCookieName
+}
+
+func (a *API) sessionCookie(token string, expiresAt time.Time, maxAge int) http.Cookie {
+	//nolint:gosec // Secure follows SCYTALE_COOKIE_SECURE; HttpOnly and SameSite are always set.
+	return http.Cookie{
+		Name:     a.sessionCookieName(),
+		Value:    token,
+		Path:     "/",
+		Expires:  expiresAt.UTC(),
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   a.cookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	}
+}
+
+func (a *API) clearSessionCookie() http.Cookie {
+	//nolint:gosec // Secure follows SCYTALE_COOKIE_SECURE; HttpOnly and SameSite are always set.
+	return http.Cookie{
+		Name:     a.sessionCookieName(),
+		Value:    "",
+		Path:     "/",
+		Expires:  time.Unix(0, 0).UTC(),
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   a.cookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	}
+}
+
+// registerAuth registers sign-in, sign-out and "who am I". The session token
+// is returned only as an HttpOnly cookie, never in a JSON body.
+func registerAuth(api *API) {
+	Register[loginInput, loginOutput](api, AuthPublic, huma.Operation{
+		OperationID:   "login",
+		Method:        http.MethodPost,
+		Path:          "/api/v1/auth/login",
+		Summary:       "Sign in with email and password and start a web User Session",
+		Tags:          []string{"auth"},
+		DefaultStatus: http.StatusOK,
+	}, func(ctx context.Context, in *loginInput) (*loginOutput, error) {
+		result, err := api.sessions.Login(ctx, identity.LoginInput{
+			Email:       in.Body.Email,
+			Password:    redact.New(in.Body.Password),
+			RequestInfo: requestInfoFromContext(ctx),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &loginOutput{
+			SetCookie: api.sessionCookie(result.Token, result.ExpiresAt, result.MaxAge),
+			Body:      userBodyFrom(result.User),
+		}, nil
+	})
+
+	Register[struct{}, logoutOutput](api, AuthUser, huma.Operation{
+		OperationID:   "logout",
+		Method:        http.MethodPost,
+		Path:          "/api/v1/auth/logout",
+		Summary:       "End the current User Session",
+		Tags:          []string{"auth"},
+		DefaultStatus: http.StatusNoContent,
+	}, func(ctx context.Context, _ *struct{}) (*logoutOutput, error) {
+		session, ok := sessionFromContext(ctx)
+		if !ok {
+			return nil, identity.ErrSessionInvalid
+		}
+		if err := api.sessions.Logout(ctx, identity.LogoutInput{
+			Session:     session,
+			RequestInfo: requestInfoFromContext(ctx),
+		}); err != nil {
+			return nil, err
+		}
+		return &logoutOutput{SetCookie: api.clearSessionCookie()}, nil
+	})
+
+	Register[struct{}, usersMeOutput](api, AuthUser, huma.Operation{
+		OperationID: "getCurrentUser",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/users/me",
+		Summary:     "Read the signed-in User's own ID, name, email and Instance Admin flag",
+		Tags:        []string{"users"},
+	}, func(ctx context.Context, _ *struct{}) (*usersMeOutput, error) {
+		session, ok := sessionFromContext(ctx)
+		if !ok {
+			return nil, identity.ErrSessionInvalid
+		}
+		return &usersMeOutput{Body: userBodyFrom(session.User)}, nil
+	})
 }
 
 func registerInstanceStatus(api *API, instance InstanceState, bootstrapTokenRequired bool) {

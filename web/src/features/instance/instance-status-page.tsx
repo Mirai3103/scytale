@@ -1,7 +1,8 @@
 import { PageError } from "@/components/page-error";
 import { PageLoading } from "@/components/page-loading";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { requestIdOf, useInstanceStatus } from "./api";
+import { requestIdOf } from "@/lib/problem";
+import { useInstanceStatus } from "./api";
 
 /** Home page: reports whether this Instance has been set up. */
 export function InstanceStatusPage() {

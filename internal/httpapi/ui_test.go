@@ -24,6 +24,7 @@ func webAssets() fstest.MapFS {
 
 func TestUISharesOriginWithAPIAndSetsSecurityHeaders(t *testing.T) {
 	api := httpapi.New(httpapi.Options{
+		Sessions: staticSessions{},
 		Logger:   discardLogger(),
 		Instance: staticInstanceState{},
 		UI:       webui.New(webAssets()),
@@ -65,6 +66,7 @@ func TestUISharesOriginWithAPIAndSetsSecurityHeaders(t *testing.T) {
 
 func TestUnknownAPIPathStaysProblemAndIsNotSwallowedByUI(t *testing.T) {
 	api := httpapi.New(httpapi.Options{
+		Sessions: staticSessions{},
 		Logger:   discardLogger(),
 		Instance: staticInstanceState{},
 		UI:       webui.New(webAssets()),
@@ -95,6 +97,7 @@ func TestUnknownAPIPathStaysProblemAndIsNotSwallowedByUI(t *testing.T) {
 
 func TestAPIResponsesAlsoCarrySecurityHeaders(t *testing.T) {
 	api := httpapi.New(httpapi.Options{
+		Sessions: staticSessions{},
 		Logger:   discardLogger(),
 		Instance: staticInstanceState{},
 		UI:       webui.New(webAssets()),
@@ -111,7 +114,7 @@ func TestAPIResponsesAlsoCarrySecurityHeaders(t *testing.T) {
 }
 
 func TestWithoutUIUnknownPathIsProblemJSON(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
 	rec := httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusNotFound {

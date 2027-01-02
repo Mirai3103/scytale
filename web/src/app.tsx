@@ -1,21 +1,44 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { useState } from "react";
 import { configureApiClient } from "./api/client";
+import { Toaster } from "./components/toaster";
+import { isSessionExpired } from "./lib/problem";
+import { emitUnauthorized } from "./lib/session-sync";
 import { router } from "./router";
 
 configureApiClient();
 
+function handleSessionError(error: unknown, client: QueryClient): void {
+  if (!isSessionExpired(error)) {
+    return;
+  }
+  client.clear();
+  emitUnauthorized();
+}
+
 export function createQueryClient(): QueryClient {
-  return new QueryClient({
+  let client!: QueryClient;
+  const onError = (error: unknown) => {
+    if (client) {
+      handleSessionError(error, client);
+    }
+  };
+  client = new QueryClient({
+    queryCache: new QueryCache({ onError }),
+    mutationCache: new MutationCache({ onError }),
     defaultOptions: {
       queries: {
         retry: false,
         refetchOnWindowFocus: false,
         staleTime: 30_000,
       },
+      mutations: {
+        retry: false,
+      },
     },
   });
+  return client;
 }
 
 export function App() {
@@ -23,6 +46,7 @@ export function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
+      <Toaster />
     </QueryClientProvider>
   );
 }

@@ -7,7 +7,8 @@ import {
 } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
 import { PageLoading } from "@/components/page-loading";
-import { ThemeToggle } from "@/components/theme-toggle";
+import { AuthSync } from "@/features/auth/auth-sync";
+import { AuthenticatedLayout } from "@/features/auth/authenticated-layout";
 import { NotFoundPage } from "@/routes/not-found-page";
 import { RouteErrorBoundary } from "@/routes/route-error-boundary";
 
@@ -20,17 +21,18 @@ const InstanceStatusPage = lazy(async () => {
   return { default: page.InstanceStatusPage };
 });
 
+const LoginPage = lazy(async () => {
+  const page = await import("./features/auth/login-page");
+  return { default: page.LoginPage };
+});
+
+type LoginSearch = { redirect?: string };
+
 function RootLayout() {
   return (
-    <div className="flex min-h-screen flex-col">
-      <header className="flex items-center justify-between gap-4 border-b px-6 py-3">
-        <span className="font-heading font-semibold tracking-wide">Scytale</span>
-        <ThemeToggle />
-      </header>
-      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col px-6 py-8">
-        <Outlet />
-      </main>
-    </div>
+    <AuthSync>
+      <Outlet />
+    </AuthSync>
   );
 }
 
@@ -42,28 +44,59 @@ function InstanceStatusRoute() {
   );
 }
 
+const rootRoute = createRootRoute({
+  component: RootLayout,
+  errorComponent: RouteErrorBoundary,
+});
+
+function LoginRoute() {
+  const search = loginRoute.useSearch();
+  return (
+    <Suspense fallback={<PageLoading />}>
+      <LoginPage redirect={search.redirect} />
+    </Suspense>
+  );
+}
+
+const loginRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/login",
+  validateSearch: (search: Record<string, unknown>): LoginSearch => {
+    const redirect = typeof search.redirect === "string" ? search.redirect : undefined;
+    return redirect === undefined ? {} : { redirect };
+  },
+  component: LoginRoute,
+  errorComponent: RouteErrorBoundary,
+});
+
+const authenticatedRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  id: "authenticated",
+  component: AuthenticatedLayout,
+});
+
+const indexRoute = createRoute({
+  getParentRoute: () => authenticatedRoute,
+  path: "/",
+  component: InstanceStatusRoute,
+  errorComponent: RouteErrorBoundary,
+});
+
+const notFoundRoute = createRoute({
+  getParentRoute: () => authenticatedRoute,
+  path: "$",
+  component: NotFoundPage,
+  errorComponent: RouteErrorBoundary,
+});
+
+const routeTree = rootRoute.addChildren([
+  loginRoute,
+  authenticatedRoute.addChildren([indexRoute, notFoundRoute]),
+]);
+
 export function createAppRouter(history?: RouterHistory) {
-  const rootRoute = createRootRoute({
-    component: RootLayout,
-    errorComponent: RouteErrorBoundary,
-  });
-
-  const indexRoute = createRoute({
-    getParentRoute: () => rootRoute,
-    path: "/",
-    component: InstanceStatusRoute,
-    errorComponent: RouteErrorBoundary,
-  });
-
-  const notFoundRoute = createRoute({
-    getParentRoute: () => rootRoute,
-    path: "$",
-    component: NotFoundPage,
-    errorComponent: RouteErrorBoundary,
-  });
-
   return createRouter({
-    routeTree: rootRoute.addChildren([indexRoute, notFoundRoute]),
+    routeTree,
     defaultErrorComponent: RouteErrorBoundary,
     ...(history ? { history } : {}),
   });

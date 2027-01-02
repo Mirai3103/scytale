@@ -26,6 +26,20 @@ components:
         - initialized
         - bootstrap_token_required
       type: object
+    LoginBody:
+      additionalProperties: false
+      properties:
+        email:
+          description: Email address; matched regardless of case and surrounding spaces.
+          maxLength: 254
+          type: string
+        password:
+          description: Password, never trimmed.
+          type: string
+      required:
+        - email
+        - password
+      type: object
     Problem:
       additionalProperties: false
       properties:
@@ -62,6 +76,27 @@ components:
         - request_id
         - errors
       type: object
+    UserBody:
+      additionalProperties: false
+      properties:
+        email:
+          description: Normalized email address.
+          type: string
+        id:
+          description: User ID.
+          type: string
+        is_instance_admin:
+          description: Whether the User is an Instance Admin.
+          type: boolean
+        name:
+          description: Display name.
+          type: string
+      required:
+        - id
+        - name
+        - email
+        - is_instance_admin
+      type: object
   securitySchemes:
     bearerToken:
       bearerFormat: opaque
@@ -78,6 +113,58 @@ info:
   version: v1
 openapi: 3.1.0
 paths:
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserBody"
+          description: OK
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      summary: Sign in with email and password and start a web User Session
+      tags:
+        - auth
+      x-scytale-auth: public
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      responses:
+        "204":
+          description: No Content
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      security:
+        - sessionCookie: []
+      summary: End the current User Session
+      tags:
+        - auth
+      x-scytale-auth: user
   /api/v1/instance/status:
     get:
       operationId: getInstanceStatus
@@ -98,6 +185,28 @@ paths:
       tags:
         - instance
       x-scytale-auth: public
+  /api/v1/users/me:
+    get:
+      operationId: getCurrentUser
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserBody"
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      security:
+        - sessionCookie: []
+      summary: Read the signed-in User's own ID, name, email and Instance Admin flag
+      tags:
+        - users
+      x-scytale-auth: user
   /livez:
     get:
       operationId: getLivez

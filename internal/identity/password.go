@@ -2,9 +2,12 @@ package identity
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 
@@ -24,7 +27,35 @@ const (
 	argon2Threads   = 1
 	argon2SaltLen   = 16
 	argon2KeyLen    = 32
+
+	// Bounds for parsing a stored PHC string. A hash written by this server
+	// stays well inside them; a corrupt or tampered row cannot make the
+	// verifier allocate unlimited memory, spin unlimited iterations or decode
+	// an unbounded string.
+	maxPHCEncodedLength = 512
+	maxArgon2MemoryKiB  = 512 * 1024
+	maxArgon2Time       = 16
+	maxArgon2Threads    = 16
+	minSaltLen          = 8
+	maxSaltLen          = 64
+	minKeyLen           = 16
+	maxKeyLen           = 64
+	minArgon2MemoryKiB  = 8
 )
+
+// dummyPasswordHash is a well-formed Argon2id PHC hash using the current
+// parameters. Verifying an unknown email against it performs the same work as
+// verifying a real User, so response timing does not reveal whether the
+// account exists, and it never matches a password.
+var dummyPasswordHash = func() string {
+	salt := make([]byte, argon2SaltLen)
+	key := make([]byte, argon2KeyLen)
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, argon2MemoryKiB, argon2Time, argon2Threads,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key),
+	)
+}()
 
 // Password rule errors name the rule a rejected password broke. They never
 // include the submitted value.
@@ -86,4 +117,108 @@ func hashPassword(password string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(key),
 	)
 	return encoded, nil
+}
+
+// storedPasswordHash is a parsed Argon2id PHC string.
+type storedPasswordHash struct {
+	memory  uint32
+	time    uint32
+	threads uint8
+	salt    []byte
+	key     []byte
+}
+
+// parsePasswordHash parses an Argon2id PHC string within the verifier's bounds.
+// Every failure is a fixed message that never includes any part of the input.
+func parsePasswordHash(encoded string) (storedPasswordHash, error) {
+	if encoded == "" || len(encoded) > maxPHCEncodedLength {
+		return storedPasswordHash{}, errors.New("password hash is malformed")
+	}
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
+		return storedPasswordHash{}, errors.New("password hash is malformed")
+	}
+	versionText, ok := strings.CutPrefix(parts[2], "v=")
+	if !ok {
+		return storedPasswordHash{}, errors.New("password hash version is missing")
+	}
+	version, err := strconv.Atoi(versionText)
+	if err != nil || version != argon2.Version {
+		return storedPasswordHash{}, errors.New("password hash version is unsupported")
+	}
+	params := strings.Split(parts[3], ",")
+	if len(params) != 3 {
+		return storedPasswordHash{}, errors.New("password hash parameters are malformed")
+	}
+	memory, ok := parsePHCParam(params[0], "m=")
+	if !ok {
+		return storedPasswordHash{}, errors.New("password hash memory parameter is invalid")
+	}
+	iterations, ok := parsePHCParam(params[1], "t=")
+	if !ok {
+		return storedPasswordHash{}, errors.New("password hash time parameter is invalid")
+	}
+	threads, ok := parsePHCParam(params[2], "p=")
+	if !ok {
+		return storedPasswordHash{}, errors.New("password hash thread parameter is invalid")
+	}
+	if memory > maxArgon2MemoryKiB || iterations < 1 || iterations > maxArgon2Time || threads < 1 || threads > maxArgon2Threads {
+		return storedPasswordHash{}, errors.New("password hash parameters are out of bounds")
+	}
+	if memory < minArgon2MemoryKiB || memory < 8*threads {
+		return storedPasswordHash{}, errors.New("password hash memory parameter is out of bounds")
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil || len(salt) < minSaltLen || len(salt) > maxSaltLen {
+		return storedPasswordHash{}, errors.New("password hash salt is invalid")
+	}
+	key, err := base64.RawStdEncoding.DecodeString(parts[5])
+	if err != nil || len(key) < minKeyLen || len(key) > maxKeyLen {
+		return storedPasswordHash{}, errors.New("password hash key is invalid")
+	}
+	return storedPasswordHash{
+		memory:  uint32(memory),
+		time:    uint32(iterations),
+		threads: uint8(threads),
+		salt:    salt,
+		key:     key,
+	}, nil
+}
+
+// parsePHCParam parses one "name=value" PHC parameter with its expected prefix.
+func parsePHCParam(raw, prefix string) (uint32, bool) {
+	value, ok := strings.CutPrefix(raw, prefix)
+	if !ok || value == "" {
+		return 0, false
+	}
+	parsed, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(parsed), true
+}
+
+// verifyPassword checks password against an Argon2id PHC hash in constant time
+// and reports whether the stored parameters are below the current ones and the
+// hash should be replaced on a successful login. A parse error means the
+// stored hash cannot be used; callers must treat it as a failed verification.
+func verifyPassword(encoded, password string) (ok bool, rehash bool, err error) {
+	stored, err := parsePasswordHash(encoded)
+	if err != nil {
+		return false, false, err
+	}
+	keyLen := uint32(len(stored.key)) //nolint:gosec // key length is bounded by maxKeyLen
+	derived := argon2.IDKey([]byte(password), stored.salt, stored.time, stored.memory, stored.threads, keyLen)
+	if subtle.ConstantTimeCompare(derived, stored.key) != 1 {
+		return false, false, nil
+	}
+	return true, passwordHashNeedsRehash(stored), nil
+}
+
+// passwordHashNeedsRehash reports whether the stored hash uses parameters below
+// the current ones. Only increased parameters trigger a rehash on login.
+func passwordHashNeedsRehash(stored storedPasswordHash) bool {
+	return stored.memory < argon2MemoryKiB ||
+		stored.time < argon2Time ||
+		stored.threads < argon2Threads
 }

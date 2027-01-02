@@ -114,16 +114,23 @@ func (s *Service) WriteFailure(ctx context.Context, event Event) error {
 	return nil
 }
 
-// Tick flushes failure summaries whose minute has ended and runs partition
-// maintenance under the partition advisory lock. The timer calls Tick every
-// tickInterval; tests call it directly with a fake clock. Summary write
-// failures are logged and do not stop partition maintenance.
+// Tick flushes failure summaries whose minute has ended, runs partition
+// maintenance under the partition advisory lock and then any extra
+// Maintenance hook (for example expired User Session cleanup). The timer calls
+// Tick every tickInterval; tests call it directly with a fake clock. Summary
+// write failures are logged and do not stop partition maintenance.
 func (s *Service) Tick(ctx context.Context) error {
 	now := s.now().UTC()
 	flushCtx, cancel := summaryContext(ctx)
 	s.flushPending(flushCtx, now, false)
 	cancel()
-	return s.maintainPartitions(ctx, now)
+	err := s.maintainPartitions(ctx, now)
+	if s.maintenance != nil {
+		if maintenanceErr := s.maintenance(ctx); maintenanceErr != nil {
+			err = errors.Join(err, fmt.Errorf("maintenance: %w", maintenanceErr))
+		}
+	}
+	return err
 }
 
 // Start launches the in-process timer. It is safe to call on a Service that

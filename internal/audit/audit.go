@@ -17,6 +17,7 @@
 package audit
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -137,6 +138,11 @@ type Options struct {
 	RetentionDays int
 	// Now returns the current time. Nil uses time.Now.
 	Now func() time.Time
+	// Maintenance runs from the in-process timer tick after partition
+	// maintenance, so the server keeps one timer for all periodic cleanup
+	// (for example deleting expired User Sessions). A failure is logged by
+	// the timer and returned by Tick; it never stops partition maintenance.
+	Maintenance func(context.Context) error
 }
 
 // Service is the public interface of the audit module.
@@ -145,6 +151,7 @@ type Service struct {
 	logger        *slog.Logger
 	now           func() time.Time
 	retentionDays int
+	maintenance   func(context.Context) error
 
 	mu      sync.Mutex
 	pending map[collapseKey]*pendingFailure
@@ -170,6 +177,7 @@ func New(pool *pgxpool.Pool, opts Options) *Service {
 		logger:        logger,
 		now:           now,
 		retentionDays: opts.RetentionDays,
+		maintenance:   opts.Maintenance,
 		pending:       make(map[collapseKey]*pendingFailure),
 	}
 }

@@ -890,7 +890,7 @@ func databaseAtVersionFive(t *testing.T) string {
 	ctx := context.Background()
 	databaseURL := testdb.URL(t)
 	pool := openAdminPool(t, databaseURL)
-	for _, table := range []string{"organization_membership_roles", "organization_memberships", "organization_roles", "organizations", "users"} {
+	for _, table := range []string{"organization_membership_roles", "organization_memberships", "organization_roles", "organizations", "user_sessions", "users"} {
 		if _, err := pool.Exec(ctx, `DROP TABLE `+table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}

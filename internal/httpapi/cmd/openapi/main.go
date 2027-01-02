@@ -10,6 +10,7 @@ import (
 	"os"
 
 	"github.com/Mirai3103/scytale/internal/httpapi"
+	"github.com/Mirai3103/scytale/internal/identity"
 )
 
 type uninitializedInstance struct{}
@@ -18,11 +19,27 @@ func (uninitializedInstance) Initialized(context.Context) (bool, error) {
 	return false, nil
 }
 
+// noSessions only satisfies the API constructor while the OpenAPI document is
+// generated; no request is served here.
+type noSessions struct{}
+
+func (noSessions) Login(context.Context, identity.LoginInput) (identity.LoginResult, error) {
+	return identity.LoginResult{}, identity.ErrInvalidCredentials
+}
+
+func (noSessions) Logout(context.Context, identity.LogoutInput) error {
+	return identity.ErrSessionInvalid
+}
+
+func (noSessions) Authenticate(context.Context, string) (identity.Session, error) {
+	return identity.Session{}, identity.ErrSessionInvalid
+}
+
 func main() {
 	outputPath := flag.String("out", "", "write the document to this file instead of standard output")
 	flag.Parse()
 
-	api := httpapi.New(httpapi.Options{Instance: uninitializedInstance{}})
+	api := httpapi.New(httpapi.Options{Instance: uninitializedInstance{}, Sessions: noSessions{}, CookieSecure: true})
 	if err := api.ValidateAuthModes(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

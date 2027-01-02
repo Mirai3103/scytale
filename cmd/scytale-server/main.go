@@ -522,9 +522,18 @@ func serve(
 	if err != nil {
 		return err
 	}
+	var identityService *identity.Service
 	auditService := audit.New(pool, audit.Options{
 		Logger:        logger,
 		RetentionDays: cfg.AuditRetentionDays,
+		// The single in-process timer also deletes expired User Sessions.
+		Maintenance: func(ctx context.Context) error {
+			if identityService == nil {
+				return nil
+			}
+			_, err := identityService.CleanupExpiredSessions(ctx)
+			return err
+		},
 	})
 	// Shutdown stops the audit timer and writes pending failure counts before
 	// the pool closes. Defers run last-in first-out, so this runs before
@@ -550,13 +559,20 @@ func serve(
 	if err != nil {
 		return fmt.Errorf("listen on configured address: %w", err)
 	}
+	identityService = identity.New(pool, identity.Options{
+		Audit:             auditService,
+		Tenancy:           tenancy.New(pool, tenancy.Options{Audit: auditService}),
+		WebSessionIdleTTL: cfg.WebSessionIdleTTL,
+		WebSessionMaxTTL:  cfg.WebSessionMaxTTL,
+	})
 	api := httpapi.New(httpapi.Options{
-		Logger: logger,
-		Health: health,
-		Instance: identity.New(pool, identity.Options{
-			Audit:   auditService,
-			Tenancy: tenancy.New(pool, tenancy.Options{Audit: auditService}),
-		}),
+		Logger:                 logger,
+		Health:                 health,
+		Instance:               identityService,
+		Sessions:               identityService,
+		CookieSecure:           cfg.CookieSecure,
+		PublicURL:              cfg.PublicURL,
+		TrustedOrigins:         cfg.TrustedOrigins,
 		BootstrapTokenRequired: cfg.BootstrapTokenRequired(),
 		UI:                     embeddedUI(),
 	})

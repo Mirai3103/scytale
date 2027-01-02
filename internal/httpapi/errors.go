@@ -28,6 +28,7 @@ type Code string
 const (
 	CodeBadRequest           Code = "bad_request"
 	CodeUnauthenticated      Code = "unauthenticated"
+	CodeInvalidCredentials   Code = "invalid_credentials" //nolint:gosec // stable error code, not a credential
 	CodeForbidden            Code = "forbidden"
 	CodeNotFound             Code = "not_found"
 	CodeMethodNotAllowed     Code = "method_not_allowed"
@@ -234,6 +235,9 @@ func fieldErrors(errs []error) []FieldError {
 			continue
 		}
 		location := detail.Location
+		if fieldLocation, ok := requiredPropertyLocation(detail.Location, detail.Message); ok {
+			location = fieldLocation
+		}
 		switch detail.Message {
 		case "unexpected property", "unknown query parameter":
 			// The location Huma built appends the submitted name. Report only
@@ -246,6 +250,28 @@ func fieldErrors(errs []error) []FieldError {
 		})
 	}
 	return out
+}
+
+// requiredPropertyLocation turns Huma's parent-located "expected required
+// property <name> to be present" error into an error at the missing property
+// so a client can show it on the matching field. The property name comes from
+// the schema, never from submitted input.
+func requiredPropertyLocation(location, message string) (string, bool) {
+	const (
+		prefix = "expected required property "
+		suffix = " to be present"
+	)
+	if !strings.HasPrefix(message, prefix) || !strings.HasSuffix(message, suffix) {
+		return "", false
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(message, prefix), suffix)
+	if name == "" || strings.ContainsAny(name, ".[] ") {
+		return "", false
+	}
+	if location == "" {
+		return name, true
+	}
+	return location + "." + name, true
 }
 
 // topLevelLocation strips every field or index segment from a Huma location,
@@ -357,6 +383,18 @@ var domainErrorMappings = []domainErrorMapping{
 		status: http.StatusServiceUnavailable,
 		code:   CodeServiceUnavailable,
 		detail: "The Instance state is not available yet.",
+	},
+	{
+		target: identity.ErrInvalidCredentials,
+		status: http.StatusUnauthorized,
+		code:   CodeInvalidCredentials,
+		detail: "Invalid email or password.",
+	},
+	{
+		target: identity.ErrSessionInvalid,
+		status: http.StatusUnauthorized,
+		code:   CodeUnauthenticated,
+		detail: "Authentication is required.",
 	},
 }
 

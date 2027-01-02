@@ -23,6 +23,7 @@ package auditest
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"sort"
@@ -37,6 +38,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/testaudit"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/argon2"
 )
 
 // Env is what the failure suite hands to a registered case. Pool is connected
@@ -87,16 +89,18 @@ var Registry = map[audit.EventType]Entry{
 		Verify: verifyOrganizationCreatedRolledBack,
 	},
 	audit.TypeUserLogin: {
-		Pending: true,
-		Reason:  "producer arrives with User sign-in (identity)",
+		Setup:  setupUserLogin,
+		Run:    runUserLogin,
+		Verify: verifyUserLoginRolledBack,
 	},
 	audit.TypeUserLockedOut: {
 		Pending: true,
 		Reason:  "producer arrives with sign-in lockout (identity)",
 	},
 	audit.TypeUserLogout: {
-		Pending: true,
-		Reason:  "producer arrives with User sign-in and sign-out (identity)",
+		Setup:  setupUserLogout,
+		Run:    runUserLogout,
+		Verify: verifyUserLogoutRolledBack,
 	},
 	audit.TypeUserPasswordChanged: {
 		Pending: true,
@@ -281,6 +285,153 @@ func requireEmptyBootstrapTables(ctx context.Context, env Env) error {
 	}
 	if rows := testaudit.Rows(env.T, env.Pool); len(rows) != 0 {
 		return fmt.Errorf("found %d audit events after a failed audit insert, want 0", len(rows))
+	}
+	return nil
+}
+
+const (
+	auditestUserEmail    = "ada@example.com"
+	auditestUserPassword = "bootstrap password 1"
+)
+
+// newIdentityService builds the identity Service the login and logout failure
+// cases exercise. Audit Event inserts still work until the suite arms the
+// forced failure after Setup.
+func newIdentityService(env Env) *identity.Service {
+	auditService := audit.New(env.Pool, audit.Options{})
+	return identity.New(env.Pool, identity.Options{
+		Audit:   auditService,
+		Tenancy: tenancy.New(env.Pool, tenancy.Options{Audit: auditService}),
+	})
+}
+
+// bootstrapAuditestUser creates the Instance, User, Organization and Membership
+// through the real bootstrap producer so a login has an account to verify.
+func bootstrapAuditestUser(ctx context.Context, env Env) error {
+	service := newIdentityService(env)
+	_, err := service.Bootstrap(ctx, identity.BootstrapInput{
+		Name:             "Ada Lovelace",
+		Email:            auditestUserEmail,
+		Password:         redact.New(auditestUserPassword),
+		OrganizationName: "Acme Corp",
+		Actor:            audit.Actor{Kind: audit.ActorServerOperator},
+	})
+	return err
+}
+
+// lowCostPasswordHash is a valid Argon2id PHC hash below the current
+// parameters, so a successful login must rehash the password inside its
+// transaction. The suite checks that the rehash rolls back with the failed
+// audit insert.
+func lowCostPasswordHash(password string) string {
+	salt := make([]byte, 16)
+	salt[0] = 0x5a
+	key := argon2.IDKey([]byte(password), salt, 1, 32*1024, 1, 32)
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		19, 32*1024, 1, 1,
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(key))
+}
+
+func setupUserLogin(ctx context.Context, env Env) error {
+	if err := bootstrapAuditestUser(ctx, env); err != nil {
+		return fmt.Errorf("bootstrap User for login failure case: %w", err)
+	}
+	if _, err := env.Pool.Exec(ctx, `UPDATE users SET password_hash = $2 WHERE email = $1`,
+		auditestUserEmail, lowCostPasswordHash(auditestUserPassword)); err != nil {
+		return fmt.Errorf("install low-cost password hash: %w", err)
+	}
+	return nil
+}
+
+func runUserLogin(ctx context.Context, env Env) error {
+	_, err := newIdentityService(env).Login(ctx, identity.LoginInput{
+		Email:       auditestUserEmail,
+		Password:    redact.New(auditestUserPassword),
+		RequestInfo: identity.RequestInfo{RequestID: "auditest-login"},
+	})
+	return err
+}
+
+func verifyUserLoginRolledBack(ctx context.Context, env Env) error {
+	var sessions int
+	if err := env.Pool.QueryRow(ctx, `SELECT count(*) FROM user_sessions`).Scan(&sessions); err != nil {
+		return fmt.Errorf("count user sessions: %w", err)
+	}
+	if sessions != 0 {
+		return fmt.Errorf("user_sessions has %d rows after the failed audit insert; the login did not roll back", sessions)
+	}
+	var passwordHash string
+	if err := env.Pool.QueryRow(ctx, `SELECT password_hash FROM users WHERE email = $1`, auditestUserEmail).Scan(&passwordHash); err != nil {
+		return fmt.Errorf("read password hash: %w", err)
+	}
+	if passwordHash != lowCostPasswordHash(auditestUserPassword) {
+		return errors.New("password hash stayed rehashed after the failed audit insert; the login did not roll back")
+	}
+	rows := testaudit.Rows(env.T, env.Pool)
+	if len(rows) != 2 {
+		return fmt.Errorf("audit_log has %d rows after the failed login, want the 2 bootstrap rows", len(rows))
+	}
+	for _, row := range rows {
+		if row.EventType == string(audit.TypeUserLogin) {
+			return errors.New("found a user.login audit row after the failed insert")
+		}
+	}
+	return nil
+}
+
+func setupUserLogout(ctx context.Context, env Env) error {
+	if err := bootstrapAuditestUser(ctx, env); err != nil {
+		return fmt.Errorf("bootstrap User for logout failure case: %w", err)
+	}
+	_, err := newIdentityService(env).Login(ctx, identity.LoginInput{
+		Email:       auditestUserEmail,
+		Password:    redact.New(auditestUserPassword),
+		RequestInfo: identity.RequestInfo{RequestID: "auditest-logout-setup-login"},
+	})
+	return err
+}
+
+func runUserLogout(ctx context.Context, env Env) error {
+	service := newIdentityService(env)
+	result, err := service.Login(ctx, identity.LoginInput{
+		Email:       auditestUserEmail,
+		Password:    redact.New(auditestUserPassword),
+		RequestInfo: identity.RequestInfo{RequestID: "auditest-logout-login"},
+	})
+	if err != nil {
+		return fmt.Errorf("log in before logout: %w", err)
+	}
+	session, err := service.Authenticate(ctx, result.Token)
+	if err != nil {
+		return fmt.Errorf("authenticate before logout: %w", err)
+	}
+	return service.Logout(ctx, identity.LogoutInput{
+		Session:     session,
+		RequestInfo: identity.RequestInfo{RequestID: "auditest-logout"},
+	})
+}
+
+func verifyUserLogoutRolledBack(ctx context.Context, env Env) error {
+	var sessions int
+	if err := env.Pool.QueryRow(ctx, `SELECT count(*) FROM user_sessions`).Scan(&sessions); err != nil {
+		return fmt.Errorf("count user sessions: %w", err)
+	}
+	if sessions != 2 {
+		return fmt.Errorf("user_sessions has %d rows after the failed audit insert, want the 2 login sessions (logout did not delete)", sessions)
+	}
+	rows := testaudit.Rows(env.T, env.Pool)
+	loginRows := 0
+	for _, row := range rows {
+		switch row.EventType {
+		case string(audit.TypeUserLogout):
+			return errors.New("found a user.logout audit row after the failed insert")
+		case string(audit.TypeUserLogin):
+			loginRows++
+		}
+	}
+	if loginRows != 2 {
+		return fmt.Errorf("user.login rows = %d, want 2 (setup and run logins)", loginRows)
 	}
 	return nil
 }
