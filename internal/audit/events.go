@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,7 +45,7 @@ const (
 const FailureBadToken = "bad_token"
 
 // TargetUnknownAccount is the target name recorded for a failed login when no
-// account matches. The typed email is never recorded.
+// User matches. The typed email is never recorded.
 const TargetUnknownAccount = "unknown account"
 
 // Event is a catalog Audit Event. The interface is sealed: only the fixed
@@ -55,6 +56,10 @@ type Event interface {
 	snapshot() Snapshot
 	validate() error
 	payload() ([]byte, error)
+	// collapsePart returns the stable event-specific fields that distinguish
+	// two failures of the same event type for per-minute collapse (for
+	// example the failure reason). It never contains secret material.
+	collapsePart() string
 }
 
 // catalogEntry is the fixed metadata every event type declares: its allowed
@@ -68,7 +73,7 @@ type catalogEntry struct {
 
 // catalog is the ordered milestone 1 event catalog. Later tickets append new
 // event types here and register their audited-change failure cases
-// (internal/audit/auditest).
+// (internal/auditest).
 var catalog = []catalogEntry{
 	{
 		eventType: TypeInstanceBootstrapped,
@@ -144,11 +149,11 @@ func EventTypes() []EventType {
 // ChangeEventTypes returns the catalog event types that have a success
 // outcome, so they are written inside the caller's transaction as audited
 // changes. Every one of them must have a case in the audited-change failure
-// suite (internal/audit/auditest).
+// suite (internal/auditest).
 func ChangeEventTypes() []EventType {
 	types := make([]EventType, 0, len(catalog))
 	for _, entry := range catalog {
-		if containsOutcome(entry.outcomes, OutcomeSuccess) {
+		if slices.Contains(entry.outcomes, OutcomeSuccess) {
 			types = append(types, entry.eventType)
 		}
 	}
@@ -169,24 +174,6 @@ func Validate(event Event) error {
 }
 
 var periodPattern = regexp.MustCompile(`^[0-9]{4}-(0[1-9]|1[0-2])$`)
-
-func containsOutcome(outcomes []Outcome, outcome Outcome) bool {
-	for _, allowed := range outcomes {
-		if allowed == outcome {
-			return true
-		}
-	}
-	return false
-}
-
-func containsActorKind(actors []ActorKind, kind ActorKind) bool {
-	for _, allowed := range actors {
-		if allowed == kind {
-			return true
-		}
-	}
-	return false
-}
 
 func validUUID(raw string) bool {
 	if len(raw) != 36 {
@@ -221,10 +208,10 @@ func (s Snapshot) validateSnapshot(entry catalogEntry) error {
 	default:
 		return fmt.Errorf("unknown scope")
 	}
-	if !containsOutcome(entry.outcomes, s.Outcome) {
+	if !slices.Contains(entry.outcomes, s.Outcome) {
 		return fmt.Errorf("outcome is not allowed for %s", entry.eventType)
 	}
-	if !containsActorKind(entry.actors, s.Actor.Kind) {
+	if !slices.Contains(entry.actors, s.Actor.Kind) {
 		return fmt.Errorf("actor kind is not allowed for %s", entry.eventType)
 	}
 	switch s.Actor.Kind {
@@ -239,6 +226,9 @@ func (s Snapshot) validateSnapshot(entry catalogEntry) error {
 		if s.Actor.ID != "" || s.Actor.Name != "" {
 			return fmt.Errorf("actor kind must not carry an ID or name")
 		}
+		if s.Credential != "" {
+			return fmt.Errorf("actor kind must not carry a credential")
+		}
 	}
 	if s.Target.ID != "" && !validUUID(s.Target.ID) {
 		return fmt.Errorf("target ID must be a UUID")
@@ -249,7 +239,8 @@ func (s Snapshot) validateSnapshot(entry catalogEntry) error {
 		return fmt.Errorf("unknown credential type")
 	}
 	if s.ClientIP != "" {
-		if _, err := netip.ParseAddr(s.ClientIP); err != nil {
+		addr, err := netip.ParseAddr(s.ClientIP)
+		if err != nil || addr.Zone() != "" {
 			return fmt.Errorf("client IP is not a valid address")
 		}
 	}
@@ -395,9 +386,25 @@ func (e UserLogin) validate() error {
 		if e.Actor.Kind != ActorUnauthenticated {
 			return fmt.Errorf("failed login actor must be unauthenticated")
 		}
+		if e.Target.ID != "" {
+			if e.Target.Name == "" {
+				return fmt.Errorf("failed login for a known User requires a target name")
+			}
+		} else if e.Target.Name != TargetUnknownAccount {
+			return fmt.Errorf("failed login for an unknown User must use target name %q", TargetUnknownAccount)
+		}
 	}
 	return nil
 }
+
+func (e InstanceBootstrapped) collapsePart() string { return e.FailureReason }
+func (OrganizationCreated) collapsePart() string    { return "" }
+func (UserLogin) collapsePart() string              { return "" }
+func (UserLockedOut) collapsePart() string          { return "" }
+func (UserLogout) collapsePart() string             { return "" }
+func (UserPasswordChanged) collapsePart() string    { return "" }
+func (UserPasswordReset) collapsePart() string      { return "" }
+func (AuditPartitionDropped) collapsePart() string  { return "" }
 
 func (UserLogin) payload() ([]byte, error) { return marshalPayload(struct{}{}) }
 
@@ -421,7 +428,7 @@ func (e UserLockedOut) payload() ([]byte, error) {
 	return marshalPayload(struct {
 		FailedAttempts int       `json:"failed_attempts"`
 		LockedUntil    time.Time `json:"locked_until"`
-	}{FailedAttempts: e.FailedAttempts, LockedUntil: e.LockedUntil})
+	}{FailedAttempts: e.FailedAttempts, LockedUntil: e.LockedUntil.UTC()})
 }
 
 func (e UserLogout) validate() error {
@@ -488,8 +495,12 @@ func (e AuditPartitionDropped) validate() error {
 	if !periodPattern.MatchString(e.Period) {
 		return fmt.Errorf("period must be YYYY-MM")
 	}
-	if _, ok := parsePartitionName(e.PartitionName); !ok {
+	m, ok := parsePartitionName(e.PartitionName)
+	if !ok {
 		return fmt.Errorf("partition name must follow the audit_log_YYYY_MM naming scheme")
+	}
+	if m.String() != e.Period {
+		return fmt.Errorf("period must match the partition month")
 	}
 	return nil
 }

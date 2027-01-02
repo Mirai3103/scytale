@@ -126,6 +126,7 @@ func TestBinaryStartupLogsAuditRetentionAndCreatesPartitions(t *testing.T) {
 	}{
 		{"default retention", "", 365},
 		{"configured retention", "SCYTALE_AUDIT_RETENTION_DAYS=90", 90},
+		{"keep forever retention", "SCYTALE_AUDIT_RETENTION_DAYS=0", 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,8 +143,11 @@ func TestBinaryStartupLogsAuditRetentionAndCreatesPartitions(t *testing.T) {
 			srv := launchServerWithEnv(t, bin, cleanEnv(env...))
 			defer srv.stop()
 			starting := srv.waitLog(t, "server starting", 15*time.Second)
-			if starting.AuditRetentionDays != tc.wantRetention {
-				t.Errorf("server starting audit_retention_days = %d, want %d", starting.AuditRetentionDays, tc.wantRetention)
+			if starting.AuditRetentionDays == nil {
+				t.Fatalf("server starting log has no audit_retention_days field: %+v", starting)
+			}
+			if *starting.AuditRetentionDays != tc.wantRetention {
+				t.Errorf("server starting audit_retention_days = %d, want %d", *starting.AuditRetentionDays, tc.wantRetention)
 			}
 			srv.waitLog(t, "server ready", 15*time.Second)
 			if status := getStatus(t, "http://"+srv.address+"/readyz"); status != http.StatusOK {
@@ -235,6 +239,49 @@ func TestBinaryRefusesStartupWhenRoleDoesNotOwnAuditLog(t *testing.T) {
 	}
 	startupErr := startupErrorMessage(t, stderr)
 	for _, want := range []string{"must own", "audit_log", otherRole} {
+		if !strings.Contains(startupErr, want) {
+			t.Errorf("startup error %q does not contain %q", startupErr, want)
+		}
+	}
+}
+
+func TestBinaryRefusesStartupWhenRoleDoesNotOwnAPartition(t *testing.T) {
+	bin := buildServer(t)
+	otherRole, _ := createBinaryTestRole(t, "audit_part_other", false)
+	databaseURL := testdb.URL(t)
+
+	// First start creates the partitions, then stop the server so the test can
+	// give one partition to another role while the parent stays with us.
+	srv := launchServerWithEnv(t, bin, cleanEnv(
+		"SCYTALE_DATABASE_URL="+databaseURL,
+		"SCYTALE_ROOT_KEY="+testRootKeyHex,
+		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+		"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+	))
+	srv.waitLog(t, "server ready", 15*time.Second)
+	srv.stop()
+
+	pool := openAdminPool(t, databaseURL)
+	partitions := auditPartitions(t, pool)
+	if len(partitions) == 0 {
+		t.Fatal("server startup created no audit partitions")
+	}
+	child := partitions[0]
+	if _, err := pool.Exec(context.Background(), "ALTER TABLE "+child+" OWNER TO "+pgx.Identifier{otherRole}.Sanitize()); err != nil {
+		t.Fatalf("change %s owner: %v", child, err)
+	}
+
+	code, _, stderr := runBinary(t, bin, nil, cleanEnv(
+		"SCYTALE_DATABASE_URL="+databaseURL,
+		"SCYTALE_ROOT_KEY="+testRootKeyHex,
+		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+		"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+	))
+	if code == 0 {
+		t.Fatalf("server exited 0 although another role owns partition %s; logs: %s", child, stderr)
+	}
+	startupErr := startupErrorMessage(t, stderr)
+	for _, want := range []string{"must own", child, otherRole} {
 		if !strings.Contains(startupErr, want) {
 			t.Errorf("startup error %q does not contain %q", startupErr, want)
 		}

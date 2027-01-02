@@ -9,23 +9,20 @@
 // month partition and recording audit_log.partition_dropped share one
 // PostgreSQL transaction.
 //
-// SQL lives in this package rather than a sqlc-generated nested package
-// because the partition manager runs dynamic DDL (CREATE TABLE ... PARTITION
-// OF, DROP TABLE) that sqlc cannot generate, and the remaining query set is
-// one INSERT plus catalog reads. The module imports pgx directly; it does not
-// import internal/postgres or other domain modules.
+// The static INSERT query lives in the sqlc-generated nested package
+// internal/audit/internal/db (ADR-0006). Dynamic DDL (CREATE TABLE ...
+// PARTITION OF, DROP TABLE), advisory locks and pg_catalog reads stay inline
+// in partition.go because sqlc cannot generate them. The module imports pgx
+// directly; it does not import internal/postgres or other domain modules.
 package audit
 
 import (
-	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -75,9 +72,13 @@ type ScopeKind string
 const (
 	// ScopeInstance is visible to Instance Admins only.
 	ScopeInstance ScopeKind = "instance"
-	// ScopeOrganization is visible to the Organization and its Projects.
+	// ScopeOrganization is visible to the Organization (Organization
+	// audit_log:read includes all of its Projects' Audit Events) and, after
+	// the Organization is deleted, to Instance Admins.
 	ScopeOrganization ScopeKind = "organization"
-	// ScopeProject is visible only to the Project.
+	// ScopeProject is visible to the Project and to its parent Organization's
+	// audit_log:read holders, and to Instance Admins after the Organization is
+	// deleted.
 	ScopeProject ScopeKind = "project"
 )
 
@@ -90,7 +91,7 @@ type Scope struct {
 	ProjectID      string
 }
 
-// CredentialType is the credential a caller authenticated with, when any.
+// CredentialType is the credential a Principal authenticated with, when any.
 type CredentialType string
 
 const (
@@ -177,13 +178,3 @@ func New(pool *pgxpool.Pool, opts Options) *Service {
 // definition. It is a caller programming error, not a runtime failure. Error
 // text names the rule and field, never the submitted value.
 var ErrInvalidEvent = errors.New("invalid audit event")
-
-// execer is the query surface shared by a transaction and the pool.
-type execer interface {
-	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
-}
-
-// rowsQuerier is the multi-row read surface shared by a transaction and the pool.
-type rowsQuerier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-}

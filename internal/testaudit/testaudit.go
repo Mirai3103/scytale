@@ -6,6 +6,7 @@ package testaudit
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -35,6 +36,9 @@ type Row struct {
 	UserAgent       string
 	CredentialType  string
 	RepeatCount     int
+	// CollapsedMinute is the start of the collapsed UTC minute for a failure
+	// summary row, nil for an immediate row.
+	CollapsedMinute *time.Time
 	Payload         string
 	// Partition is the child table the row lives in (tableoid), for example
 	// audit_log_2026_01.
@@ -63,9 +67,24 @@ func (r Row) Texts() []string {
 		r.ClientIP,
 		r.UserAgent,
 		r.CredentialType,
+		r.RepeatCountString(),
+		r.CollapsedMinuteText(),
 		r.Payload,
 		r.Partition,
 	}
+}
+
+// RepeatCountString formats RepeatCount for leak-marker scanning.
+func (r Row) RepeatCountString() string {
+	return strconv.Itoa(r.RepeatCount)
+}
+
+// CollapsedMinuteText formats CollapsedMinute for leak-marker scanning.
+func (r Row) CollapsedMinuteText() string {
+	if r.CollapsedMinute == nil {
+		return ""
+	}
+	return r.CollapsedMinute.UTC().Format(time.RFC3339Nano)
 }
 
 // Rows reads every Audit Event row across all partitions in occurred_at and
@@ -80,7 +99,7 @@ func Rows(t *testing.T, pool *pgxpool.Pool) []Row {
 		       COALESCE(target_name, ''), COALESCE(environment_name, ''),
 		       COALESCE(folder_path, ''), COALESCE(host(client_ip), ''),
 		       COALESCE(user_agent, ''), COALESCE(credential_type, ''),
-		       repeat_count, payload::text, tableoid::regclass::text
+		       repeat_count, collapsed_minute, payload::text, tableoid::regclass::text
 		FROM audit_log
 		ORDER BY occurred_at, id`)
 	if err != nil {
@@ -98,7 +117,7 @@ func Rows(t *testing.T, pool *pgxpool.Pool) []Row {
 			&row.TargetName, &row.EnvironmentName,
 			&row.FolderPath, &row.ClientIP,
 			&row.UserAgent, &row.CredentialType,
-			&row.RepeatCount, &row.Payload, &row.Partition,
+			&row.RepeatCount, &row.CollapsedMinute, &row.Payload, &row.Partition,
 		); err != nil {
 			t.Fatalf("scan audit event: %v", err)
 		}

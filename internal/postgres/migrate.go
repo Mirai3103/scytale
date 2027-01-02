@@ -50,20 +50,13 @@ type MigrateHook func(ctx context.Context, tx pgx.Tx) error
 // It reuses the pool's resolved connection configuration so pool-only URL
 // options do not break the migration connection.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	return migrateWithHook(ctx, pool, nil)
+	return MigrateWithHook(ctx, pool, nil)
 }
 
-// MigrateWithHook is Migrate with a hook that runs in its own transaction on a
-// separate connection after every migration and schema release record are
-// verified, before the migration lock is released. A failing hook fails the
-// run; other replicas waiting for the lock never observe a half-applied
-// post-migration step.
-func MigrateWithHook(ctx context.Context, pool *pgxpool.Pool, hook MigrateHook) error {
-	return migrateWithHook(ctx, pool, hook)
-}
-
-// runMigrateHook runs hook in one transaction on a fresh connection while the
-// caller still holds the migration session lock.
+// runMigrateHook runs hook in one transaction on a separate pgx connection
+// while the caller still holds the migration session lock. It dials its own
+// connection because goose's database/sql handle yields *sql.Tx, while the
+// hook runs in a pgx.Tx; the migration lock stays held on the goose session.
 func runMigrateHook(ctx context.Context, connConfig *pgx.ConnConfig, hook MigrateHook) error {
 	conn, err := pgx.ConnectConfig(ctx, connConfig)
 	if err != nil {
@@ -84,7 +77,11 @@ func runMigrateHook(ctx context.Context, connConfig *pgx.ConnConfig, hook Migrat
 	return nil
 }
 
-func migrateWithHook(ctx context.Context, pool *pgxpool.Pool, hook MigrateHook) error {
+// MigrateWithHook is Migrate with a hook that runs in its own transaction
+// after every migration and schema release record are verified, before the
+// migration lock is released. A failing hook fails the run; other replicas
+// waiting for the lock never observe a half-applied post-migration step.
+func MigrateWithHook(ctx context.Context, pool *pgxpool.Pool, hook MigrateHook) error {
 	connConfig := pool.Config().ConnConfig
 	if connConfig == nil {
 		return errors.New("database pool has no connection configuration")

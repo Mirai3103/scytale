@@ -11,9 +11,15 @@
 -- ADR-0006's single-column keys. Only the owner can add and drop partitions
 -- (ADR-0010), so migrate must leave ownership with the server's role.
 --
--- repeat_count is the number of identical failures the row stands for. A
--- failure is written immediately with repeat_count 1; the summary written when
--- the minute ends carries the total count (>= 2).
+-- repeat_count is the number of occurrences represented by THIS row, so
+-- SUM(repeat_count) over a scope is the exact number of occurrences. An
+-- immediate failure row has repeat_count 1 and collapsed_minute NULL. A
+-- summary row carries collapsed_minute = the UTC minute being collapsed (which
+-- is also its occurred_at, so it lands in the same month partition as the
+-- failures it summarizes) and repeat_count = the repeats beyond the first
+-- (total - 1, >= 1). If the first occurrence could not be written immediately
+-- (a transient database failure), the summary row covers every occurrence in
+-- that minute instead (repeat_count = total, >= 1).
 --
 -- payload holds event-specific fields as a JSON object written only from each
 -- event type's fixed Go struct (internal/audit). Indexes stay minimal until the
@@ -39,6 +45,7 @@ CREATE TABLE audit_log (
     user_agent text,
     credential_type text CHECK (credential_type IS NULL OR credential_type IN ('web_session', 'cli_session', 'access_token')),
     repeat_count integer NOT NULL DEFAULT 1 CHECK (repeat_count >= 1),
+    collapsed_minute timestamptz,
     payload jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload) = 'object'),
     PRIMARY KEY (id, occurred_at),
     CONSTRAINT audit_log_single_scope_check CHECK (
@@ -46,9 +53,13 @@ CREATE TABLE audit_log (
         OR (scope = 'organization' AND organization_id IS NOT NULL AND project_id IS NULL)
         OR (scope = 'project' AND organization_id IS NOT NULL AND project_id IS NOT NULL)
     ),
+    CONSTRAINT audit_log_repeat_check CHECK (
+        (collapsed_minute IS NULL AND repeat_count = 1)
+        OR (collapsed_minute IS NOT NULL AND repeat_count >= 1)
+    ),
     CONSTRAINT audit_log_actor_identity_check CHECK (
-        (actor_kind IN ('user', 'machine_identity') AND actor_id IS NOT NULL AND actor_name IS NOT NULL)
-        OR (actor_kind IN ('server_operator', 'system', 'unauthenticated') AND actor_id IS NULL)
+        (actor_kind IN ('user', 'machine_identity') AND actor_id IS NOT NULL AND actor_name IS NOT NULL AND actor_name <> '')
+        OR (actor_kind IN ('server_operator', 'system', 'unauthenticated') AND actor_id IS NULL AND actor_name IS NULL)
     )
 ) PARTITION BY RANGE (occurred_at);
 

@@ -81,12 +81,63 @@ func parsePartitionName(name string) (month, bool) {
 	return month{year: parsed.Year(), month: parsed.Month()}, true
 }
 
+// relation identifies a database relation by schema and name. Dynamic DDL is
+// always schema-qualified with it, so a search_path that puts another schema
+// first can never create, drop or alter the wrong table.
+type relation struct {
+	schema string
+	name   string
+}
+
+func (r relation) qualified() string {
+	return pgx.Identifier{r.schema, r.name}.Sanitize()
+}
+
+func (r relation) displayName() string {
+	if r.schema == "public" {
+		return r.name
+	}
+	return r.schema + "." + r.name
+}
+
+// catalogQuerier is the query surface shared by a transaction and the pool
+// for catalog reads.
+type catalogQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// resolveAuditLog resolves the Audit Log parent to its schema and name
+// through the connection's search_path. It reports found=false when the table
+// does not exist.
+func resolveAuditLog(ctx context.Context, q catalogQuerier) (relation, bool, error) {
+	var rel relation
+	err := q.QueryRow(ctx, `
+		SELECT n.nspname, c.relname
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid = to_regclass($1)`, auditLogTable).Scan(&rel.schema, &rel.name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return relation{}, false, nil
+	}
+	if err != nil {
+		return relation{}, false, fmt.Errorf("resolve audit log table: %w", err)
+	}
+	return rel, true, nil
+}
+
 // EnsurePartitions creates the current UTC month's partition and the next
 // two months if they do not exist. Startup calls it before becoming ready, so
-// a fresh migrated database has partitions before the first write. Concurrent
+// a freshly migrated database has partitions before the first write. Concurrent
 // callers serialize on the transaction-scoped partition advisory lock.
 func (s *Service) EnsurePartitions(ctx context.Context) error {
-	now := s.now().UTC()
+	return s.ensurePartitions(ctx, s.now().UTC())
+}
+
+// ensurePartitions commits the current and next two months' partitions in
+// their own transaction under the advisory lock. Partition creation is never
+// rolled back by a failed retention drop.
+func (s *Service) ensurePartitions(ctx context.Context, now time.Time) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin audit partition setup: %w", err)
@@ -95,7 +146,14 @@ func (s *Service) EnsurePartitions(ctx context.Context) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, partitionLockKey); err != nil {
 		return fmt.Errorf("lock audit partitions: %w", err)
 	}
-	if err := ensurePartitionsTx(ctx, tx, now); err != nil {
+	parent, found, err := resolveAuditLog(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("audit log table %q does not exist", auditLogTable)
+	}
+	if err := ensurePartitionsTx(ctx, tx, parent, now); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -104,7 +162,7 @@ func (s *Service) EnsurePartitions(ctx context.Context) error {
 	return nil
 }
 
-func ensurePartitionsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
+func ensurePartitionsTx(ctx context.Context, tx pgx.Tx, parent relation, now time.Time) error {
 	current := monthOf(now)
 	for i := range partitionsAhead + 1 {
 		m := current.add(i)
@@ -112,8 +170,8 @@ func ensurePartitionsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
 		to := m.next().start().Format(time.RFC3339)
 		statement := fmt.Sprintf(
 			"CREATE TABLE IF NOT EXISTS %s PARTITION OF %s FOR VALUES FROM ('%s') TO ('%s')",
-			pgx.Identifier{m.partitionName()}.Sanitize(),
-			pgx.Identifier{auditLogTable}.Sanitize(),
+			pgx.Identifier{parent.schema, m.partitionName()}.Sanitize(),
+			parent.qualified(),
 			from,
 			to,
 		)
@@ -127,132 +185,184 @@ func ensurePartitionsTx(ctx context.Context, tx pgx.Tx, now time.Time) error {
 // expiredCutoffMonth returns the oldest UTC month kept under the retention
 // setting, and whether retention is enabled at all.
 //
-// Retention rule: with retentionDays > 0, cutoff := now - retentionDays*24h.
-// A month partition is expired when its whole month lies before cutoff, which
-// is equivalent to its month start being before the UTC month containing
-// cutoff. Events in the cutoff month stay until that month ends, so events can
-// outlive the retention period by up to a month (ADR-0008). retentionDays == 0
-// keeps everything forever.
+// Retention rule: with retentionDays > 0, cutoff := now - retentionDays UTC
+// calendar days. A month partition is expired when its whole month lies before
+// cutoff, which is equivalent to its month start being before the UTC month
+// containing cutoff. Events in the cutoff month stay until that month ends, so
+// events can outlive the retention period by up to a month (ADR-0008).
+// retentionDays == 0 keeps everything forever.
+//
+// AddDate does exact calendar-day arithmetic on the time struct instead of
+// multiplying retentionDays by 24h in a time.Duration, which overflows int64
+// at 106752 days and would move the cutoff centuries into the future.
 func (s *Service) expiredCutoffMonth(now time.Time) (month, bool) {
 	if s.retentionDays <= 0 {
 		return month{}, false
 	}
-	cutoff := now.UTC().Add(-time.Duration(s.retentionDays) * 24 * time.Hour)
+	cutoff := now.UTC().AddDate(0, 0, -s.retentionDays)
 	return monthOf(cutoff), true
 }
 
-// maintainPartitions creates the current and next two months' partitions and
-// drops expired managed partitions, each drop in the same transaction as its
-// audit_log.partition_dropped event. The whole step holds the transaction
-// advisory lock, so replicas running the timer concurrently do the work once:
-// the loser waits and then observes the already-created or already-dropped
-// partitions. A failure anywhere rolls the whole step back: if the event
-// insert fails the drop is rolled back, and if a drop fails no event is
-// written.
+// maintainPartitions first commits the current and next two months'
+// partitions in their own locked transaction, then drops each expired managed
+// partition in its own locked transaction together with its
+// audit_log.partition_dropped event (ADR-0008: the drop and its event share
+// one transaction per partition). A drop failure therefore never undoes
+// partition creation, and the remaining expired partitions are still tried;
+// every failure is returned joined, and a failed partition writes no event.
+// Replicas running concurrently serialize on the advisory lock in every
+// transaction and skip partitions another replica already dropped.
 func (s *Service) maintainPartitions(ctx context.Context, now time.Time) error {
+	if err := s.ensurePartitions(ctx, now); err != nil {
+		return err
+	}
+	cutoff, limited := s.expiredCutoffMonth(now)
+	if !limited {
+		return nil
+	}
+	relations, _, found, err := auditLogOwnership(ctx, s.pool)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("audit log table %q does not exist", auditLogTable)
+	}
+	var errs []error
+	for _, item := range relations {
+		if item.parent {
+			continue
+		}
+		m, ok := parsePartitionName(item.relation.name)
+		if !ok || !m.before(cutoff) {
+			continue
+		}
+		if err := s.dropPartitionAndRecord(ctx, item.relation, m, now); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// dropPartitionAndRecord drops one expired partition table and inserts its
+// audit_log.partition_dropped event in one transaction under the advisory
+// lock. The event's occurred_at is now, so it routes to the current month's
+// partition (just ensured above), never to the dropped partition. If another
+// replica dropped the partition while the lock was awaited, it is a no-op.
+func (s *Service) dropPartitionAndRecord(ctx context.Context, rel relation, m month, now time.Time) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin audit partition maintenance: %w", err)
+		return fmt.Errorf("begin audit partition drop %s: %w", rel.displayName(), err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, partitionLockKey); err != nil {
 		return fmt.Errorf("lock audit partitions: %w", err)
 	}
-	if err := ensurePartitionsTx(ctx, tx, now); err != nil {
-		return err
+	var exists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'r'
+		)`, rel.schema, rel.name).Scan(&exists); err != nil {
+		return fmt.Errorf("check audit partition %s: %w", rel.displayName(), err)
 	}
-	names, err := listChildPartitions(ctx, tx)
-	if err != nil {
-		return err
+	if !exists {
+		return nil
 	}
-	cutoff, limited := s.expiredCutoffMonth(now)
-	for _, name := range names {
-		m, ok := parsePartitionName(name)
-		if !ok {
-			continue
-		}
-		if limited && m.before(cutoff) {
-			if err := dropPartitionAndRecord(ctx, tx, name, m, now); err != nil {
-				return err
-			}
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit audit partition maintenance: %w", err)
-	}
-	return nil
-}
-
-func listChildPartitions(ctx context.Context, q rowsQuerier) ([]string, error) {
-	rows, err := q.Query(ctx, `
-		SELECT c.relname
-		FROM pg_inherits i
-		JOIN pg_class c ON c.oid = i.inhrelid
-		WHERE i.inhparent = to_regclass($1)
-		ORDER BY c.relname`, auditLogTable)
-	if err != nil {
-		return nil, fmt.Errorf("list audit partitions: %w", err)
-	}
-	defer rows.Close()
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("read audit partition name: %w", err)
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list audit partitions: %w", err)
-	}
-	return names, nil
-}
-
-// dropPartitionAndRecord drops one expired partition table and inserts its
-// audit_log.partition_dropped event in tx. The event's occurred_at is now, so
-// it routes to the current month's partition (just ensured above), never to
-// the dropped partition.
-func dropPartitionAndRecord(ctx context.Context, tx pgx.Tx, name string, m month, now time.Time) error {
-	if _, err := tx.Exec(ctx, "DROP TABLE "+pgx.Identifier{name}.Sanitize()); err != nil {
-		return fmt.Errorf("drop audit partition %s: %w", name, err)
+	if _, err := tx.Exec(ctx, "DROP TABLE "+rel.qualified()); err != nil {
+		return fmt.Errorf("drop audit partition %s: %w", rel.displayName(), err)
 	}
 	event := AuditPartitionDropped{
 		Snapshot: Snapshot{
 			Outcome: OutcomeSuccess,
 			Scope:   Scope{Kind: ScopeInstance},
 			Actor:   Actor{Kind: ActorSystem},
-			Target:  Target{Name: name},
+			Target:  Target{Name: rel.name},
 		},
-		PartitionName: name,
+		PartitionName: rel.name,
 		Period:        m.String(),
 	}
 	if err := Validate(event); err != nil {
 		return err
 	}
-	if err := insertEvent(ctx, tx, event, now, 1); err != nil {
-		return fmt.Errorf("record dropped audit partition %s: %w", name, err)
+	if err := insertEvent(ctx, tx, event, now, 1, nil); err != nil {
+		return fmt.Errorf("record dropped audit partition %s: %w", rel.displayName(), err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit audit partition drop %s: %w", rel.displayName(), err)
 	}
 	return nil
 }
 
-// CheckOwnership verifies that the server's database role owns the Audit Log
-// table. Only the owner can add and drop partitions (ADR-0010), so startup
-// refuses to run otherwise. The returned error names the requirement and the
-// roles involved, never a secret.
-func CheckOwnership(ctx context.Context, pool *pgxpool.Pool) error {
-	var owner, current string
-	err := pool.QueryRow(ctx, `
-		SELECT pg_get_userbyid(c.relowner), current_user
+// auditLogRelation is one relation returned by the ownership catalog read.
+type auditLogRelation struct {
+	relation relation
+	owner    string
+	parent   bool
+}
+
+// auditLogOwnership reads the parent and every direct child partition with
+// their owner, the current role and whether each row is the parent. Rows are
+// ordered children first and the parent last so ownership transfer never
+// depends on relation name ordering.
+func auditLogOwnership(ctx context.Context, q catalogQuerier) ([]auditLogRelation, string, bool, error) {
+	rows, err := q.Query(ctx, `
+		SELECT n.nspname, c.relname, pg_get_userbyid(c.relowner), current_user,
+		       (c.oid = to_regclass($1)) AS is_parent
 		FROM pg_class c
-		WHERE c.oid = to_regclass($1)`, auditLogTable).Scan(&owner, &current)
-	if errors.Is(err, pgx.ErrNoRows) {
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid = to_regclass($1)
+		   OR c.oid IN (SELECT i.inhrelid FROM pg_inherits i WHERE i.inhparent = to_regclass($1))
+		ORDER BY (c.oid = to_regclass($1)), c.relname`, auditLogTable)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("list audit log relations: %w", err)
+	}
+	defer rows.Close()
+	var relations []auditLogRelation
+	var current string
+	for rows.Next() {
+		var item auditLogRelation
+		if err := rows.Scan(&item.relation.schema, &item.relation.name, &item.owner, &current, &item.parent); err != nil {
+			return nil, "", false, fmt.Errorf("read audit log relation: %w", err)
+		}
+		relations = append(relations, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", false, fmt.Errorf("list audit log relations: %w", err)
+	}
+	if len(relations) == 0 {
+		return nil, "", false, nil
+	}
+	return relations, current, true, nil
+}
+
+// CheckOwnership verifies that the server's database role owns the Audit Log
+// table and every managed month partition. Only the owner can add and drop
+// partitions (ADR-0010), so startup refuses to run otherwise. The returned
+// error names the requirement and the non-owned relations with their owner
+// roles, never a secret.
+func CheckOwnership(ctx context.Context, pool *pgxpool.Pool) error {
+	relations, current, found, err := auditLogOwnership(ctx, pool)
+	if err != nil {
+		return err
+	}
+	if !found {
 		return fmt.Errorf("audit log table %q does not exist", auditLogTable)
 	}
-	if err != nil {
-		return fmt.Errorf("check audit log table ownership: %w", err)
+	var problems []string
+	for _, item := range relations {
+		if !item.parent {
+			if _, managed := parsePartitionName(item.relation.name); !managed {
+				continue
+			}
+		}
+		if item.owner != current {
+			problems = append(problems, fmt.Sprintf("%s is owned by database role %q", item.relation.displayName(), item.owner))
+		}
 	}
-	if owner != current {
-		return fmt.Errorf("audit log table %q is owned by database role %q, but the server role %q must own it to manage partitions", auditLogTable, owner, current)
+	if len(problems) > 0 {
+		return fmt.Errorf("the server role %q must own the Audit Log table and its partitions to manage partitions; %s", current, strings.Join(problems, ", "))
 	}
 	return nil
 }
@@ -265,8 +375,10 @@ func CheckOwnership(ctx context.Context, pool *pgxpool.Pool) error {
 // Audit Log table does not exist yet it is a no-op too.
 //
 // PostgreSQL does not propagate ALTER TABLE ... OWNER TO from a partitioned
-// parent to its partitions, so every child is transferred explicitly, children
-// first and the parent last.
+// parent to its partitions, so every child is transferred explicitly. The
+// catalog read orders children first and the parent last, and relations
+// already owned by role are skipped so re-running migrate takes no lock on
+// them.
 func TransferOwnership(ctx context.Context, tx pgx.Tx, role string) error {
 	if role == "" {
 		return errors.New("audit log owner role is empty")
@@ -285,50 +397,22 @@ func TransferOwnership(ctx context.Context, tx pgx.Tx, role string) error {
 	if !roleExists {
 		return fmt.Errorf("audit log owner role %q does not exist", role)
 	}
-	names, err := auditLogRelations(ctx, tx)
+	relations, _, found, err := auditLogOwnership(ctx, tx)
 	if err != nil {
 		return err
 	}
-	if len(names) == 0 {
+	if !found {
 		return nil
 	}
 	owner := pgx.Identifier{role}.Sanitize()
-	// names is ordered by name, and older audit_log sorts before its
-	// audit_log_YYYY_MM children; transfer in reverse so children go first.
-	for i := len(names) - 1; i >= 0; i-- {
-		statement := "ALTER TABLE " + pgx.Identifier{names[i]}.Sanitize() + " OWNER TO " + owner
+	for _, item := range relations {
+		if item.owner == role {
+			continue
+		}
+		statement := "ALTER TABLE " + item.relation.qualified() + " OWNER TO " + owner
 		if _, err := tx.Exec(ctx, statement); err != nil {
-			return fmt.Errorf("transfer audit log table %s to role %q: %w", names[i], role, err)
+			return fmt.Errorf("transfer audit log table %s to role %q: %w", item.relation.displayName(), role, err)
 		}
 	}
 	return nil
-}
-
-// auditLogRelations returns the parent and direct child partitions ordered by
-// name, or nil when the Audit Log table does not exist.
-func auditLogRelations(ctx context.Context, q rowsQuerier) ([]string, error) {
-	rows, err := q.Query(ctx, `
-		SELECT c.relname
-		FROM pg_class c
-		WHERE c.oid = to_regclass($1)
-		   OR c.oid IN (
-		     SELECT i.inhrelid FROM pg_inherits i WHERE i.inhparent = to_regclass($1)
-		   )
-		ORDER BY c.relname`, auditLogTable)
-	if err != nil {
-		return nil, fmt.Errorf("list audit log tables: %w", err)
-	}
-	defer rows.Close()
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("read audit log table name: %w", err)
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list audit log tables: %w", err)
-	}
-	return names, nil
 }

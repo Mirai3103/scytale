@@ -492,7 +492,7 @@ type binaryLogEntry struct {
 	Address            string `json:"address"`
 	Error              string `json:"error"`
 	Warning            string `json:"warning"`
-	AuditRetentionDays int    `json:"audit_retention_days"`
+	AuditRetentionDays *int   `json:"audit_retention_days"`
 }
 
 type runningServer struct {

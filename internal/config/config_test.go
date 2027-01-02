@@ -309,6 +309,50 @@ func TestParseMigrateLearnsServerRoleFromDatabaseURL(t *testing.T) {
 		}
 	})
 
+	t.Run("server URL without an explicit user role is rejected", func(t *testing.T) {
+		_, _, err := parseMigrate(t, []string{
+			"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+			"SCYTALE_DATABASE_URL=postgres://localhost:5432/scytale?sslmode=disable&application_name=" + secret,
+		})
+		if err == nil {
+			t.Fatal("ParseMigrate() error = nil, want an explicit user role error for SCYTALE_DATABASE_URL")
+		}
+		if !strings.Contains(err.Error(), "SCYTALE_DATABASE_URL") || !strings.Contains(err.Error(), "user role") {
+			t.Errorf("error %q does not name SCYTALE_DATABASE_URL needing an explicit user role", err)
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "localhost") {
+			t.Errorf("error %q leaks a setting value", err)
+		}
+	})
+
+	t.Run("no connection warning for the unused server URL", func(t *testing.T) {
+		cfg, warnings, err := parseMigrate(t, []string{
+			"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+			"SCYTALE_DATABASE_URL=postgres://app:secret@db.example.com:5432/scytale?sslmode=disable",
+		})
+		if err != nil {
+			t.Fatalf("ParseMigrate() error = %v", err)
+		}
+		if cfg.ServerRole != "app" {
+			t.Errorf("ServerRole = %q, want app", cfg.ServerRole)
+		}
+		for _, warning := range warnings {
+			if strings.Contains(warning, "SCYTALE_DATABASE_URL") {
+				t.Errorf("warnings = %v, want no connection warning for the URL migrate never connects to", warnings)
+			}
+		}
+	})
+
+	t.Run("migrate URL alone performs no ownership transfer", func(t *testing.T) {
+		cfg, _, err := parseMigrate(t, []string{"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB})
+		if err != nil {
+			t.Fatalf("ParseMigrate() error = %v", err)
+		}
+		if cfg.ServerRole != "" {
+			t.Errorf("ServerRole = %q, want empty when SCYTALE_DATABASE_URL is unset", cfg.ServerRole)
+		}
+	})
+
 	t.Run("configured but invalid server URL is reported without values", func(t *testing.T) {
 		_, _, err := parseMigrate(t, []string{
 			"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,

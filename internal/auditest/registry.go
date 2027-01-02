@@ -2,15 +2,23 @@
 // audited change in the Audit Event catalog, forcing the Audit Event insert to
 // fail must roll the change back (nothing committed).
 //
+// It lives outside internal/audit so the audit module keeps its strict
+// one-way import rule (ADR-0006): audited-change cases for producers in other
+// modules (identity, tenancy) can be registered here without importing those
+// modules into audit.
+//
 // Registry maps each catalog change event (a success event, per
-// audit.ChangeEventTypes) to an Entry. A real entry provides Run (invokes the
-// real producer in a test database where ForceInsertFailure makes every audit
-// insert fail) and Verify (checks the change rolled back). A catalog event
-// whose producer arrives in a later ticket is registered as Pending with the
-// reason and no case; the producing ticket replaces it with Run and Verify.
-// CheckRegistry fails when a catalog change event has no entry at all, so a
-// new audited change cannot be added to the catalog without being accounted
-// for here.
+// audit.ChangeEventTypes) to an Entry. A real entry may provide Setup, which
+// runs before Audit Event inserts are forced to fail so the producer can reach
+// the change under test (bootstrap, login and Organization creation may
+// themselves write Audit Events); a setup error fails the suite and is never
+// treated as a rolled-back change. Run then invokes the real producer with
+// every Audit Event insert forced to fail and must return the producer's
+// error, and Verify checks that the change rolled back. A catalog event whose
+// producer arrives in a later ticket is registered as Pending with the reason
+// and no case; the producing ticket replaces it with a real case. CheckRegistry
+// fails when a catalog change event has no entry at all, so a new audited
+// change cannot be added to the catalog without being accounted for here.
 package auditest
 
 import (
@@ -28,11 +36,10 @@ import (
 )
 
 // Env is what the failure suite hands to a registered case. Pool is connected
-// to a fresh copy of the migrated test database whose Audit Event inserts
-// currently fail.
+// to a fresh copy of the migrated test database. During Setup every Audit
+// Event insert still works; from Run onwards every insert fails.
 type Env struct {
 	T           *testing.T
-	Context     context.Context
 	Pool        *pgxpool.Pool
 	DatabaseURL string
 }
@@ -40,16 +47,20 @@ type Env struct {
 // Entry registers how the failure suite exercises one catalog change event.
 type Entry struct {
 	// Pending marks a catalog change event whose producer does not exist yet.
-	// It must state Reason and must not carry Run or Verify. The ticket that
-	// adds the producer replaces the Pending entry with a real case.
+	// It must state Reason and must not carry Setup, Run or Verify. The ticket
+	// that adds the producer replaces the Pending entry with a real case.
 	Pending bool
 	// Reason explains why a Pending event has no case yet.
 	Reason string
-	// Run invokes the real producer with the Audit Event insert forced to
-	// fail. It must return the producer's error (the rolled-back change).
-	Run func(env Env) error
+	// Setup prepares the state the change needs before Audit Event inserts
+	// are forced to fail. It may write Audit Events. Nil means no setup. A
+	// setup error fails the test; it is never counted as a rolled-back change.
+	Setup func(ctx context.Context, env Env) error
+	// Run invokes the real producer with Audit Event inserts forced to fail.
+	// It must return the producer's error (the rolled-back change).
+	Run func(ctx context.Context, env Env) error
 	// Verify checks that nothing from the change committed.
-	Verify func(env Env) error
+	Verify func(ctx context.Context, env Env) error
 }
 
 // Registry covers every catalog change event. Events without a producer yet
@@ -110,8 +121,8 @@ func CheckRegistry(entries map[audit.EventType]Entry) error {
 			if strings.TrimSpace(entry.Reason) == "" {
 				problems = append(problems, fmt.Sprintf("pending audit change event %s must state why it has no case yet", eventType))
 			}
-			if entry.Run != nil || entry.Verify != nil {
-				problems = append(problems, fmt.Sprintf("pending audit change event %s must not register Run or Verify", eventType))
+			if entry.Setup != nil || entry.Run != nil || entry.Verify != nil {
+				problems = append(problems, fmt.Sprintf("pending audit change event %s must not register Setup, Run or Verify", eventType))
 			}
 			continue
 		}
@@ -154,22 +165,22 @@ func ForceInsertFailure(t *testing.T, pool *pgxpool.Pool) {
 	}
 }
 
-func runPartitionDropped(env Env) error {
+func runPartitionDropped(ctx context.Context, env Env) error {
 	now := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
 	svc := audit.New(env.Pool, audit.Options{
 		Now:           func() time.Time { return now },
 		RetentionDays: 30,
 	})
-	if err := svc.EnsurePartitions(env.Context); err != nil {
+	if err := svc.EnsurePartitions(ctx); err != nil {
 		return fmt.Errorf("ensure partitions: %w", err)
 	}
 	now = time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC)
-	return svc.Tick(env.Context)
+	return svc.Tick(ctx)
 }
 
-func verifyPartitionDroppedRolledBack(env Env) error {
+func verifyPartitionDroppedRolledBack(ctx context.Context, env Env) error {
 	var exists bool
-	if err := env.Pool.QueryRow(env.Context, `SELECT to_regclass('audit_log_2026_01') IS NOT NULL`).Scan(&exists); err != nil {
+	if err := env.Pool.QueryRow(ctx, `SELECT to_regclass('audit_log_2026_01') IS NOT NULL`).Scan(&exists); err != nil {
 		return fmt.Errorf("check expired partition: %w", err)
 	}
 	if !exists {

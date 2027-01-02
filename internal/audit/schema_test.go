@@ -97,6 +97,7 @@ func TestSchemaIsPartitionedByMonthWithScopeChecksAndNoForeignKeys(t *testing.T)
 	if err != nil {
 		t.Fatalf("read primary key: %v", err)
 	}
+	defer pkRows.Close()
 	var pkColumns []string
 	for pkRows.Next() {
 		var name string
@@ -105,7 +106,9 @@ func TestSchemaIsPartitionedByMonthWithScopeChecksAndNoForeignKeys(t *testing.T)
 		}
 		pkColumns = append(pkColumns, name)
 	}
-	pkRows.Close()
+	if err := pkRows.Err(); err != nil {
+		t.Fatalf("read primary key: %v", err)
+	}
 	if got, want := strings.Join(pkColumns, ","), "id,occurred_at"; got != want {
 		t.Errorf("primary key columns = %s, want %s", got, want)
 	}
@@ -169,6 +172,84 @@ func TestSchemaIsPartitionedByMonthWithScopeChecksAndNoForeignKeys(t *testing.T)
 		if err := insert(tc.scope, tc.org, tc.proj); err == nil {
 			t.Errorf("invalid %s scope insert succeeded, want CHECK rejection", tc.name)
 		}
+	}
+
+	// Actor identity CHECK: User and Machine Identity actors carry an ID and
+	// a non-empty name; Server Operator, System and Unauthenticated actors
+	// carry neither.
+	actorInsert := func(kind string, actorID, actorName any) error {
+		id, err := uuid.NewV7()
+		if err != nil {
+			t.Fatalf("uuid.NewV7: %v", err)
+		}
+		_, err = pool.Exec(ctx, `
+			INSERT INTO audit_log (id, occurred_at, event_type, outcome, scope, actor_kind, actor_id, actor_name)
+			VALUES ($1, $2, 'user.logout', 'success', 'instance', $3, $4, $5)`,
+			id.String(), time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC), kind, actorID, actorName)
+		return err
+	}
+	for _, tc := range []struct {
+		name  string
+		kind  string
+		id    any
+		actor any
+	}{
+		{"user", "user", testUserID, "ada@example.com"},
+		{"machine identity", "machine_identity", testUserID, "ci-runner"},
+		{"system", "system", nil, nil},
+		{"unauthenticated", "unauthenticated", nil, nil},
+		{"server operator", "server_operator", nil, nil},
+	} {
+		if err := actorInsert(tc.kind, tc.id, tc.actor); err != nil {
+			t.Errorf("valid %s actor insert error = %v", tc.name, err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		kind  string
+		id    any
+		actor any
+	}{
+		{"user without name", "user", testUserID, nil},
+		{"user with empty name", "user", testUserID, ""},
+		{"user without id", "user", nil, "ada@example.com"},
+		{"system with name", "system", nil, "someone"},
+		{"system with id", "system", testUserID, nil},
+		{"server operator with name", "server_operator", nil, "operator"},
+	} {
+		if err := actorInsert(tc.kind, tc.id, tc.actor); err == nil {
+			t.Errorf("invalid %s actor insert succeeded, want CHECK rejection", tc.name)
+		}
+	}
+
+	// Repeat CHECK: an immediate row has repeat_count 1 and no collapsed
+	// minute; a summary row has a collapsed minute and repeat_count >= 1.
+	repeatInsert := func(repeat int, collapsed any) error {
+		id, err := uuid.NewV7()
+		if err != nil {
+			t.Fatalf("uuid.NewV7: %v", err)
+		}
+		_, err = pool.Exec(ctx, `
+			INSERT INTO audit_log (id, occurred_at, event_type, outcome, scope, actor_kind, repeat_count, collapsed_minute)
+			VALUES ($1, $2, 'audit_log.partition_dropped', 'success', 'instance', 'system', $3, $4)`,
+			id.String(), time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC), repeat, collapsed)
+		return err
+	}
+	missingMinute := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	if err := repeatInsert(1, nil); err != nil {
+		t.Errorf("immediate repeat row error = %v", err)
+	}
+	if err := repeatInsert(1, missingMinute); err != nil {
+		t.Errorf("summary repeat row with one repeat error = %v", err)
+	}
+	if err := repeatInsert(2, missingMinute); err != nil {
+		t.Errorf("summary repeat row with two repeats error = %v", err)
+	}
+	if err := repeatInsert(2, nil); err == nil {
+		t.Error("immediate row with repeat_count 2 succeeded, want CHECK rejection")
+	}
+	if err := repeatInsert(0, missingMinute); err == nil {
+		t.Error("summary row with repeat_count 0 succeeded, want CHECK rejection")
 	}
 
 	// Append-only API: the module exposes no update or delete for events.

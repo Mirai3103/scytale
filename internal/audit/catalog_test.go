@@ -103,6 +103,15 @@ func TestCatalogValidationRejectsEventsOutsideTheirDefinition(t *testing.T) {
 				ClientIP: "203.0.113.10",
 			},
 		},
+		audit.UserLogin{
+			Snapshot: audit.Snapshot{
+				Outcome:  audit.OutcomeFailure,
+				Scope:    audit.Scope{Kind: audit.ScopeInstance},
+				Actor:    audit.Actor{Kind: audit.ActorUnauthenticated},
+				Target:   audit.Target{ID: testUserID, Name: "ada@example.com"},
+				ClientIP: "203.0.113.10",
+			},
+		},
 		audit.UserLockedOut{
 			Snapshot: audit.Snapshot{
 				Outcome: audit.OutcomeSuccess,
@@ -233,6 +242,50 @@ func TestCatalogValidationRejectsEventsOutsideTheirDefinition(t *testing.T) {
 				Actor:   audit.Actor{Kind: audit.ActorUser, ID: testUserID, Name: "ada@example.com"},
 			},
 		}},
+		{"user login failure unknown email with typed target name", audit.UserLogin{
+			Snapshot: audit.Snapshot{
+				Outcome:  audit.OutcomeFailure,
+				Scope:    audit.Scope{Kind: audit.ScopeInstance},
+				Actor:    audit.Actor{Kind: audit.ActorUnauthenticated},
+				Target:   audit.Target{Name: "ada@example.com"},
+				ClientIP: "203.0.113.10",
+			},
+		}},
+		{"user login failure unknown email with empty target name", audit.UserLogin{
+			Snapshot: audit.Snapshot{
+				Outcome: audit.OutcomeFailure,
+				Scope:   audit.Scope{Kind: audit.ScopeInstance},
+				Actor:   audit.Actor{Kind: audit.ActorUnauthenticated},
+			},
+		}},
+		{"user login failure known user without target name", audit.UserLogin{
+			Snapshot: audit.Snapshot{
+				Outcome: audit.OutcomeFailure,
+				Scope:   audit.Scope{Kind: audit.ScopeInstance},
+				Actor:   audit.Actor{Kind: audit.ActorUnauthenticated},
+				Target:  audit.Target{ID: testUserID},
+			},
+		}},
+		{"unauthenticated actor with credential", audit.UserLogin{
+			Snapshot: audit.Snapshot{
+				Outcome:    audit.OutcomeFailure,
+				Scope:      audit.Scope{Kind: audit.ScopeInstance},
+				Actor:      audit.Actor{Kind: audit.ActorUnauthenticated},
+				Target:     audit.Target{Name: audit.TargetUnknownAccount},
+				Credential: audit.CredentialWebSession,
+			},
+		}},
+		{"system actor with credential", audit.AuditPartitionDropped{
+			Snapshot: audit.Snapshot{
+				Outcome:    audit.OutcomeSuccess,
+				Scope:      audit.Scope{Kind: audit.ScopeInstance},
+				Actor:      audit.Actor{Kind: audit.ActorSystem},
+				Target:     audit.Target{Name: "audit_log_2026_01"},
+				Credential: audit.CredentialAccessToken,
+			},
+			PartitionName: "audit_log_2026_01",
+			Period:        "2026-01",
+		}},
 		{"user locked out non-positive attempts", audit.UserLockedOut{
 			Snapshot: audit.Snapshot{
 				Outcome: audit.OutcomeSuccess,
@@ -345,12 +398,32 @@ func TestCatalogValidationRejectsEventsOutsideTheirDefinition(t *testing.T) {
 			PartitionName: "other_table",
 			Period:        "2026-01",
 		}},
+		{"partition dropped period does not match partition name", audit.AuditPartitionDropped{
+			Snapshot: audit.Snapshot{
+				Outcome: audit.OutcomeSuccess,
+				Scope:   audit.Scope{Kind: audit.ScopeInstance},
+				Actor:   audit.Actor{Kind: audit.ActorSystem},
+				Target:  audit.Target{Name: "audit_log_2026_01"},
+			},
+			PartitionName: "audit_log_2026_01",
+			Period:        "2026-02",
+		}},
 		{"invalid client ip", audit.UserLogin{
 			Snapshot: audit.Snapshot{
 				Outcome:  audit.OutcomeFailure,
 				Scope:    audit.Scope{Kind: audit.ScopeInstance},
 				Actor:    audit.Actor{Kind: audit.ActorUnauthenticated},
+				Target:   audit.Target{Name: audit.TargetUnknownAccount},
 				ClientIP: "not-an-ip",
+			},
+		}},
+		{"zoned ipv6 client ip", audit.UserLogin{
+			Snapshot: audit.Snapshot{
+				Outcome:  audit.OutcomeFailure,
+				Scope:    audit.Scope{Kind: audit.ScopeInstance},
+				Actor:    audit.Actor{Kind: audit.ActorUnauthenticated},
+				Target:   audit.Target{Name: audit.TargetUnknownAccount},
+				ClientIP: "fe80::1%eth0",
 			},
 		}},
 		{"unknown credential", audit.UserLogin{

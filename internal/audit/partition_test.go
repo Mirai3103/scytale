@@ -3,6 +3,7 @@ package audit_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -10,8 +11,9 @@ import (
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/audit"
-	"github.com/Mirai3103/scytale/internal/audit/auditest"
+	"github.com/Mirai3103/scytale/internal/auditest"
 	"github.com/Mirai3103/scytale/internal/config"
+	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/testaudit"
 	"github.com/Mirai3103/scytale/internal/testdb"
 	"github.com/google/uuid"
@@ -178,6 +180,188 @@ func TestRetentionBoundaryUsesWholeUTCMonths(t *testing.T) {
 	})
 }
 
+func TestHugeRetentionDoesNotOverflow(t *testing.T) {
+	ctx := context.Background()
+	for _, days := range []int{106752, 365000, 1000000} {
+		t.Run(fmt.Sprintf("%d days", days), func(t *testing.T) {
+			pool := openPool(t, testdb.URL(t))
+			clock := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+			svc := newService(pool, clock, days, nil)
+			if err := svc.EnsurePartitions(ctx); err != nil {
+				t.Fatalf("EnsurePartitions() error = %v", err)
+			}
+			if err := svc.Tick(ctx); err != nil {
+				t.Fatalf("Tick() error = %v", err)
+			}
+			assertPartitions(t, pool, "audit_log_2026_04", "audit_log_2026_05", "audit_log_2026_06")
+			requireRowCount(t, pool, 0)
+		})
+	}
+}
+
+func TestNonUTCClockUsesUTCMonth(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t, testdb.URL(t))
+	// 23:30 on January 31 in UTC-5 is 04:30 on February 1 in UTC.
+	nonUTC := time.Date(2026, 1, 31, 23, 30, 0, 0, time.FixedZone("UTC-5", -5*60*60))
+	svc := audit.New(pool, audit.Options{
+		RetentionDays: 365,
+		Now:           func() time.Time { return nonUTC },
+	})
+	if err := svc.EnsurePartitions(ctx); err != nil {
+		t.Fatalf("EnsurePartitions() error = %v", err)
+	}
+	assertPartitions(t, pool, "audit_log_2026_02", "audit_log_2026_03", "audit_log_2026_04")
+}
+
+func openPoolWithSearchPath(t *testing.T, databaseURL, searchPath string) *pgxpool.Pool {
+	t.Helper()
+	cfg, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatalf("parse database URL: %v", err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = searchPath
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open pool with search_path %q: %v", searchPath, err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(context.Background()); err != nil {
+		t.Fatalf("ping pool with search_path %q: %v", searchPath, err)
+	}
+	return pool
+}
+
+func schemaPartitions(t *testing.T, pool *pgxpool.Pool, schema string) []string {
+	t.Helper()
+	rows, err := pool.Query(context.Background(), `
+		SELECT c.relname
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relname LIKE 'audit_log_%'
+		ORDER BY c.relname`, schema)
+	if err != nil {
+		t.Fatalf("list partitions in schema %s: %v", schema, err)
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan partition name: %v", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list partitions in schema %s: %v", schema, err)
+	}
+	return names
+}
+
+func TestPartitionManagementUsesResolvedSchemaNotSearchPath(t *testing.T) {
+	ctx := context.Background()
+	// Create the role before the test database so it is dropped after the
+	// database that holds objects it owns.
+	role := newTestRole(t, "audit_alt_owner")
+	baseURL := testdb.EmptyURL(t)
+	adminPool := openPool(t, baseURL)
+	if _, err := adminPool.Exec(ctx, `CREATE SCHEMA audit_home; CREATE SCHEMA decoy`); err != nil {
+		t.Fatalf("create schemas: %v", err)
+	}
+	homePool := openPoolWithSearchPath(t, baseURL, "audit_home, public")
+	if err := postgres.Migrate(ctx, homePool); err != nil {
+		t.Fatalf("migrate into audit_home: %v", err)
+	}
+	clock := newFakeClock(time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC))
+	if err := newService(homePool, clock, 30, nil).EnsurePartitions(ctx); err != nil {
+		t.Fatalf("EnsurePartitions() error = %v", err)
+	}
+	if got, want := schemaPartitions(t, adminPool, "audit_home"), []string{"audit_log_2026_01", "audit_log_2026_02", "audit_log_2026_03"}; !slices.Equal(got, want) {
+		t.Fatalf("audit_home partitions = %v, want %v", got, want)
+	}
+
+	// Decoy tables with partition names in the schema that comes first on the
+	// server's search_path must never be targeted by partition DDL.
+	if _, err := adminPool.Exec(ctx, `
+		CREATE TABLE decoy.audit_log_2026_01 (keep integer);
+		CREATE TABLE decoy.audit_log_2026_02 (keep integer);`); err != nil {
+		t.Fatalf("create decoy tables: %v", err)
+	}
+	var decoyOwnerBefore string
+	if err := adminPool.QueryRow(ctx, `
+		SELECT pg_get_userbyid(c.relowner)
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'decoy' AND c.relname = 'audit_log_2026_01'`).Scan(&decoyOwnerBefore); err != nil {
+		t.Fatalf("read decoy owner: %v", err)
+	}
+
+	pool := openPoolWithSearchPath(t, baseURL, "decoy, audit_home")
+	clock.Set(time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC))
+	svc := newService(pool, clock, 30, nil)
+	if err := svc.Tick(ctx); err != nil {
+		t.Fatalf("Tick() error = %v", err)
+	}
+
+	if got, want := schemaPartitions(t, adminPool, "decoy"), []string{"audit_log_2026_01", "audit_log_2026_02"}; !slices.Equal(got, want) {
+		t.Errorf("decoy tables = %v, want %v untouched (no future partitions created there, no decoy table dropped)", got, want)
+	}
+	if got, want := schemaPartitions(t, adminPool, "audit_home"), []string{"audit_log_2026_03", "audit_log_2026_04", "audit_log_2026_05", "audit_log_2026_06"}; !slices.Equal(got, want) {
+		t.Errorf("audit_home partitions = %v, want %v", got, want)
+	}
+	rows := requireRowCount(t, pool, 2)
+	for _, row := range rows {
+		if row.EventType != string(audit.TypeAuditPartitionDropped) || !strings.HasSuffix(row.Partition, "audit_home.audit_log_2026_04") && row.Partition != "audit_log_2026_04" {
+			t.Errorf("partition_dropped row = %+v, want an event in the current audit_home partition", row)
+		}
+	}
+
+	// Ownership transfer must alter the audit_home relations, never the decoy
+	// tables shadowing their names.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if err := audit.TransferOwnership(ctx, tx, role); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("TransferOwnership() error = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	for _, table := range []string{"audit_home.audit_log", "audit_home.audit_log_2026_03", "audit_home.audit_log_2026_04"} {
+		if got := tableOwner(t, adminPool, table); got != role {
+			t.Errorf("owner of %s = %q, want %q", table, got, role)
+		}
+	}
+	for _, table := range []string{"decoy.audit_log_2026_01", "decoy.audit_log_2026_02"} {
+		if got := tableOwner(t, adminPool, table); got != decoyOwnerBefore {
+			t.Errorf("owner of decoy table %s = %q, want unchanged %q", table, got, decoyOwnerBefore)
+		}
+	}
+}
+
+func TestCheckOwnershipRequiresServerRoleToOwnPartitions(t *testing.T) {
+	ctx := context.Background()
+	other := newTestRole(t, "audit_part_owner")
+	pool := openPool(t, testdb.URL(t))
+	clock := newFakeClock(time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC))
+	if err := newService(pool, clock, 365, nil).EnsurePartitions(ctx); err != nil {
+		t.Fatalf("EnsurePartitions() error = %v", err)
+	}
+	if _, err := pool.Exec(ctx, "ALTER TABLE audit_log_2026_01 OWNER TO "+pgx.Identifier{other}.Sanitize()); err != nil {
+		t.Fatalf("change partition owner: %v", err)
+	}
+	err := audit.CheckOwnership(ctx, pool)
+	if err == nil {
+		t.Fatal("CheckOwnership() error = nil when another role owns a child partition")
+	}
+	for _, want := range []string{"must own", "audit_log_2026_01", other} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("CheckOwnership() error = %q, want it to contain %q", err, want)
+		}
+	}
+}
+
 func setupRetentionScenario(t *testing.T) (*audit.Service, *pgxpool.Pool, *fakeClock) {
 	t.Helper()
 	pool := openPool(t, testdb.URL(t))
@@ -198,8 +382,11 @@ func TestPartitionDropRollsBackWhenAuditInsertFails(t *testing.T) {
 	if err := svc.Tick(ctx); err == nil {
 		t.Fatal("Tick() error = nil although the audit insert was forced to fail")
 	}
-	// The whole maintenance transaction rolled back, including the new partitions.
-	assertPartitions(t, pool, "audit_log_2026_01", "audit_log_2026_02", "audit_log_2026_03")
+	// Each drop and its event roll back together, but partition creation was
+	// committed first and remains.
+	assertPartitions(t, pool,
+		"audit_log_2026_01", "audit_log_2026_02", "audit_log_2026_03",
+		"audit_log_2026_04", "audit_log_2026_05", "audit_log_2026_06")
 	requireRowCount(t, pool, 0)
 }
 
@@ -211,12 +398,22 @@ func TestPartitionDropFailureWritesNoEvent(t *testing.T) {
 	if _, err := pool.Exec(ctx, `CREATE VIEW keep_january AS SELECT id FROM audit_log_2026_01`); err != nil {
 		t.Fatalf("create dependent view: %v", err)
 	}
-	if err := svc.Tick(ctx); err == nil {
+	err := svc.Tick(ctx)
+	if err == nil {
 		t.Fatal("Tick() error = nil although the partition drop failed")
 	}
-	// The whole maintenance transaction rolled back, including the new partitions.
-	assertPartitions(t, pool, "audit_log_2026_01", "audit_log_2026_02", "audit_log_2026_03")
-	requireRowCount(t, pool, 0)
+	if !strings.Contains(err.Error(), "audit_log_2026_01") {
+		t.Errorf("Tick() error = %q, want it to name audit_log_2026_01", err)
+	}
+	// The failed drop and its event rolled back, while partition creation and
+	// the other expired partition's drop committed in their own transactions.
+	assertPartitions(t, pool,
+		"audit_log_2026_01", "audit_log_2026_03",
+		"audit_log_2026_04", "audit_log_2026_05", "audit_log_2026_06")
+	rows := requireRowCount(t, pool, 1)
+	if rows[0].EventType != string(audit.TypeAuditPartitionDropped) || rows[0].TargetName != "audit_log_2026_02" || rows[0].Partition != "audit_log_2026_04" {
+		t.Errorf("partition_dropped row = %+v, want only audit_log_2026_02 dropped", rows[0])
+	}
 
 	if _, err := pool.Exec(ctx, `DROP VIEW keep_january`); err != nil {
 		t.Fatalf("drop dependent view: %v", err)
@@ -225,11 +422,16 @@ func TestPartitionDropFailureWritesNoEvent(t *testing.T) {
 		t.Fatalf("Tick() after removing the blocker error = %v", err)
 	}
 	assertPartitions(t, pool, "audit_log_2026_03", "audit_log_2026_04", "audit_log_2026_05", "audit_log_2026_06")
-	rows := requireRowCount(t, pool, 2)
+	rows = requireRowCount(t, pool, 2)
+	seen := map[string]bool{}
 	for _, row := range rows {
 		if row.EventType != string(audit.TypeAuditPartitionDropped) || row.Partition != "audit_log_2026_04" {
 			t.Errorf("partition_dropped row = %+v", row)
 		}
+		seen[row.TargetName] = true
+	}
+	if !seen["audit_log_2026_01"] || !seen["audit_log_2026_02"] {
+		t.Errorf("partition_dropped targets = %v, want audit_log_2026_01 and audit_log_2026_02", seen)
 	}
 }
 
@@ -416,8 +618,50 @@ func TestTransferOwnershipTransfersParentAndPartitions(t *testing.T) {
 		t.Errorf("TransferOwnership(unknown role) error = %v, want error naming %q", err, missing)
 	}
 
-	// An empty role is rejected.
+	// Running the transfer again when every relation is already owned by the
+	// role skips them: ALTER TABLE ... OWNER TO would need ACCESS EXCLUSIVE
+	// and block on the share lock held by holder, so a re-run that succeeds
+	// immediately proves already-owned relations are not touched.
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin lock holder: %v", err)
+	}
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM audit_log_2026_01`); err != nil {
+		_ = holder.Rollback(ctx)
+		t.Fatalf("lock partition: %v", err)
+	}
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		_ = holder.Rollback(ctx)
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '200ms'`); err != nil {
+		_ = tx.Rollback(ctx)
+		_ = holder.Rollback(ctx)
+		t.Fatalf("set lock timeout: %v", err)
+	}
+	if err := audit.TransferOwnership(ctx, tx, role); err != nil {
+		_ = tx.Rollback(ctx)
+		_ = holder.Rollback(ctx)
+		t.Fatalf("TransferOwnership(already owned) error = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		_ = holder.Rollback(ctx)
+		t.Fatalf("commit: %v", err)
+	}
+	_ = holder.Rollback(ctx)
+
+	// An empty role is rejected before touching the transaction.
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
 	if err := audit.TransferOwnership(ctx, tx, ""); err == nil {
 		t.Error("TransferOwnership(empty role) error = nil, want error")
 	}
+	var one int
+	if err := tx.QueryRow(ctx, `SELECT 1`).Scan(&one); err != nil {
+		t.Errorf("transaction was unusable after the empty-role check: %v", err)
+	}
+	_ = tx.Rollback(ctx)
 }

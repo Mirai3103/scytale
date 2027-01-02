@@ -2,13 +2,14 @@ package audit_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/audit"
-	"github.com/Mirai3103/scytale/internal/audit/auditest"
+	"github.com/Mirai3103/scytale/internal/auditest"
 	"github.com/Mirai3103/scytale/internal/testaudit"
 	"github.com/Mirai3103/scytale/internal/testdb"
 	"github.com/Mirai3103/scytale/internal/testleak"
@@ -93,8 +94,8 @@ func TestWriteChangeCommitsAndRollsBackWithCallerTransaction(t *testing.T) {
 	if row.ClientIP != "203.0.113.7" || row.UserAgent != "TestBrowser/1.0" || row.CredentialType != "web_session" {
 		t.Errorf("request snapshot = ip %q ua %q credential %q", row.ClientIP, row.UserAgent, row.CredentialType)
 	}
-	if row.RepeatCount != 1 || row.Payload != "{}" {
-		t.Errorf("repeat_count/payload = %d/%s, want 1/{}", row.RepeatCount, row.Payload)
+	if row.RepeatCount != 1 || row.CollapsedMinute != nil || row.Payload != "{}" {
+		t.Errorf("repeat_count/collapsed_minute/payload = %d/%v/%s, want 1/nil/{}", row.RepeatCount, row.CollapsedMinute, row.Payload)
 	}
 	if row.Partition != "audit_log_2026_01" {
 		t.Errorf("partition = %q, want audit_log_2026_01", row.Partition)
@@ -139,7 +140,7 @@ func TestWriteFailureLogsJSONWithoutSecretsWhenWriteFails(t *testing.T) {
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
 
-	event := loginFailure(audit.Actor{Kind: audit.ActorUnauthenticated}, audit.Target{Name: markers.Key}, "203.0.113.9")
+	event := loginFailure(audit.Actor{Kind: audit.ActorUnauthenticated}, audit.Target{ID: testUserID, Name: markers.Key}, "203.0.113.9")
 	event.UserAgent = markers.Token
 	if err := svc.WriteFailure(ctx, event); err != nil {
 		t.Fatalf("WriteFailure() error = %v, want nil (write failure goes to logs)", err)
@@ -180,8 +181,8 @@ func TestFailuresCollapsePerMinute(t *testing.T) {
 
 	writeFailure(loginFailure(unauthenticated, unknown, "198.51.100.1"))
 	rows := requireRowCount(t, pool, 1)
-	if rows[0].RepeatCount != 1 || !rows[0].OccurredAt.Equal(clock.Now()) {
-		t.Fatalf("first failure = repeat %d at %v, want immediate repeat 1 at %v", rows[0].RepeatCount, rows[0].OccurredAt, clock.Now())
+	if rows[0].RepeatCount != 1 || rows[0].CollapsedMinute != nil || !rows[0].OccurredAt.Equal(clock.Now()) {
+		t.Fatalf("first failure = repeat %d collapsed %v at %v, want immediate repeat 1, no collapsed minute, at %v", rows[0].RepeatCount, rows[0].CollapsedMinute, rows[0].OccurredAt, clock.Now())
 	}
 
 	// Identical failures in the same minute are counted, not written again.
@@ -195,31 +196,39 @@ func TestFailuresCollapsePerMinute(t *testing.T) {
 	requireRowCount(t, pool, 2)
 
 	// A different target is not identical.
-	writeFailure(loginFailure(unauthenticated, audit.Target{Name: "other account"}, "198.51.100.1"))
+	writeFailure(loginFailure(unauthenticated, audit.Target{ID: testUserID2, Name: "grace@example.com"}, "198.51.100.1"))
 	requireRowCount(t, pool, 3)
 
 	// For an authenticated actor the client IP is not part of the identity.
 	userActor := audit.Actor{Kind: audit.ActorUser, ID: testUserID, Name: "ada@example.com"}
-	passwordFailure := func(actor audit.Actor, ip string) audit.UserPasswordChanged {
+	passwordFailure := func(actor audit.Actor, ip, environment, folder string) audit.UserPasswordChanged {
 		return audit.UserPasswordChanged{Snapshot: audit.Snapshot{
-			Outcome:    audit.OutcomeFailure,
-			Scope:      audit.Scope{Kind: audit.ScopeInstance},
-			Actor:      actor,
-			Target:     audit.Target{ID: actor.ID, Name: actor.Name},
-			ClientIP:   ip,
-			Credential: audit.CredentialWebSession,
+			Outcome:     audit.OutcomeFailure,
+			Scope:       audit.Scope{Kind: audit.ScopeInstance},
+			Actor:       actor,
+			Target:      audit.Target{ID: actor.ID, Name: actor.Name},
+			ClientIP:    ip,
+			Environment: environment,
+			FolderPath:  folder,
+			Credential:  audit.CredentialWebSession,
 		}}
 	}
-	writeFailure(passwordFailure(userActor, "198.51.100.10"))
+	writeFailure(passwordFailure(userActor, "198.51.100.10", "", ""))
 	requireRowCount(t, pool, 4)
 	clock.Advance(5 * time.Second)
-	writeFailure(passwordFailure(userActor, "198.51.100.11"))
+	writeFailure(passwordFailure(userActor, "198.51.100.11", "", ""))
 	requireRowCount(t, pool, 4)
+
+	// A different Folder path or environment is not identical (I4).
+	writeFailure(passwordFailure(userActor, "198.51.100.10", "", "/secrets"))
+	requireRowCount(t, pool, 5)
+	writeFailure(passwordFailure(userActor, "198.51.100.10", "production", ""))
+	requireRowCount(t, pool, 6)
 
 	// A different Audit Actor is not identical.
 	otherUser := audit.Actor{Kind: audit.ActorUser, ID: testUserID2, Name: "grace@example.com"}
-	writeFailure(passwordFailure(otherUser, "198.51.100.10"))
-	requireRowCount(t, pool, 5)
+	writeFailure(passwordFailure(otherUser, "198.51.100.10", "", ""))
+	requireRowCount(t, pool, 7)
 
 	// Successful actions are never collapsed.
 	for range 2 {
@@ -235,9 +244,12 @@ func TestFailuresCollapsePerMinute(t *testing.T) {
 			t.Fatalf("commit: %v", err)
 		}
 	}
-	requireRowCount(t, pool, 7)
+	requireRowCount(t, pool, 9)
 
-	// When the minute ends, one summary per collapsed set carries the count.
+	// When the minute ends, one summary per collapsed set carries the repeats
+	// beyond the first occurrence, collapsed_minute marks the window, and
+	// SUM(repeat_count) equals the total number of occurrences.
+	minute := time.Date(2026, 1, 10, 10, 0, 0, 0, time.UTC)
 	clock.Set(time.Date(2026, 1, 10, 10, 1, 5, 0, time.UTC))
 	if err := svc.Tick(ctx); err != nil {
 		t.Fatalf("Tick() error = %v", err)
@@ -245,7 +257,7 @@ func TestFailuresCollapsePerMinute(t *testing.T) {
 	rows = testaudit.Rows(t, pool)
 	var summaries []testaudit.Row
 	for _, row := range rows {
-		if row.RepeatCount > 1 {
+		if row.CollapsedMinute != nil {
 			summaries = append(summaries, row)
 		}
 	}
@@ -260,20 +272,28 @@ func TestFailuresCollapsePerMinute(t *testing.T) {
 	if !ok {
 		t.Fatalf("no user.login summary in %+v", summaries)
 	}
-	if loginSummary.RepeatCount != 3 || loginSummary.Outcome != "failure" ||
+	if loginSummary.RepeatCount != 2 || loginSummary.Outcome != "failure" ||
 		loginSummary.ActorKind != "unauthenticated" || loginSummary.TargetName != audit.TargetUnknownAccount ||
-		loginSummary.ClientIP != "198.51.100.1" {
-		t.Errorf("login summary = %+v, want repeat 3 for the unauthenticated target from 198.51.100.1", loginSummary)
+		loginSummary.ClientIP != "198.51.100.1" || !loginSummary.CollapsedMinute.Equal(minute) || !loginSummary.OccurredAt.Equal(minute) {
+		t.Errorf("login summary = %+v, want repeat 2 (the repeats beyond the first) collapsed_minute and occurred_at %v", loginSummary, minute)
 	}
-	if !loginSummary.OccurredAt.Equal(clock.Now()) {
-		t.Errorf("login summary occurred_at = %v, want %v", loginSummary.OccurredAt, clock.Now())
+	// 1 immediate + 2 repeat occurrences = 3 total occurrences.
+	loginTotal := 0
+	for _, row := range rows {
+		if row.EventType == string(audit.TypeUserLogin) && row.ActorKind == "unauthenticated" &&
+			row.TargetName == audit.TargetUnknownAccount && row.ClientIP == "198.51.100.1" {
+			loginTotal += row.RepeatCount
+		}
+	}
+	if loginTotal != 3 {
+		t.Errorf("sum(repeat_count) for the collapsed login = %d, want 3 total occurrences", loginTotal)
 	}
 	passwordSummary, ok := byType[string(audit.TypeUserPasswordChanged)]
 	if !ok {
 		t.Fatalf("no user.password_changed summary in %+v", summaries)
 	}
-	if passwordSummary.RepeatCount != 2 || passwordSummary.ActorID != testUserID {
-		t.Errorf("password summary = %+v, want repeat 2 for the first user actor", passwordSummary)
+	if passwordSummary.RepeatCount != 1 || passwordSummary.ActorID != testUserID || !passwordSummary.CollapsedMinute.Equal(minute) {
+		t.Errorf("password summary = %+v, want repeat 1 for the second occurrence of the first user actor", passwordSummary)
 	}
 	// The authenticated summary is for the first actor only: the second actor's
 	// single occurrence has no summary.
@@ -303,16 +323,17 @@ func TestFailureInNextMinuteFlushesPreviousSummaryImmediately(t *testing.T) {
 		t.Fatalf("WriteFailure() error = %v", err)
 	}
 	rows := requireRowCount(t, pool, 3)
+	minute := time.Date(2026, 1, 10, 10, 0, 0, 0, time.UTC)
 	var summary, immediate testaudit.Row
 	for _, row := range rows {
-		if row.RepeatCount == 2 {
+		if row.CollapsedMinute != nil && row.RepeatCount == 1 && row.OccurredAt.Equal(minute) {
 			summary = row
-		} else if row.RepeatCount == 1 && row.OccurredAt.Equal(clock.Now()) {
+		} else if row.CollapsedMinute == nil && row.OccurredAt.Equal(clock.Now()) {
 			immediate = row
 		}
 	}
-	if summary.ID == "" || summary.OccurredAt.Equal(rows[0].OccurredAt) {
-		t.Errorf("previous minute summary = %+v, want written with the new failure", summary)
+	if summary.ID == "" || summary.CollapsedMinute == nil || !summary.CollapsedMinute.Equal(minute) {
+		t.Errorf("previous minute summary = %+v, want collapsed_minute %v with the new failure", summary, minute)
 	}
 	if immediate.ID == "" {
 		t.Errorf("no immediate first event in the new minute: %+v", rows)
@@ -324,10 +345,47 @@ func TestFailureInNextMinuteFlushesPreviousSummaryImmediately(t *testing.T) {
 	requireRowCount(t, pool, 3)
 }
 
+func TestSummaryFlushIgnoresCancelledCallerContext(t *testing.T) {
+	ctx := context.Background()
+	svc, pool, clock, logs := setupService(t, time.Date(2026, 1, 10, 10, 0, 10, 0, time.UTC), 365)
+	unknown := audit.Actor{Kind: audit.ActorUnauthenticated}
+	target := audit.Target{Name: audit.TargetUnknownAccount}
+	failure := loginFailure(unknown, target, "198.51.100.1")
+	for range 2 {
+		if err := svc.WriteFailure(ctx, failure); err != nil {
+			t.Fatalf("WriteFailure() error = %v", err)
+		}
+	}
+	requireRowCount(t, pool, 1)
+
+	// A later-minute failure whose caller context is already cancelled must
+	// still flush the previous minute's summary (with a fresh context).
+	clock.Set(time.Date(2026, 1, 10, 10, 2, 0, 0, time.UTC))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.WriteFailure(cancelled, failure); err != nil {
+		t.Fatalf("WriteFailure(cancelled) error = %v, want nil", err)
+	}
+	rows := requireRowCount(t, pool, 2)
+	var summary testaudit.Row
+	for _, row := range rows {
+		if row.CollapsedMinute != nil {
+			summary = row
+		}
+	}
+	if summary.ID == "" || summary.RepeatCount != 1 || !summary.CollapsedMinute.Equal(time.Date(2026, 1, 10, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("rows after cancelled rollover = %+v, want the previous minute summary", rows)
+	}
+	if !strings.Contains(logs.String(), "audit event write failed") {
+		t.Errorf("logs = %s, want the failed immediate write for the cancelled request logged", logs.String())
+	}
+}
+
 func TestShutdownFlushesPendingCountsAndStopsTimer(t *testing.T) {
 	ctx := context.Background()
 	svc, pool, _, _ := setupService(t, time.Date(2026, 1, 10, 10, 0, 10, 0, time.UTC), 365)
 	svc.Start()
+	t.Cleanup(func() { svc.Shutdown(context.Background()) })
 	unknown := audit.Actor{Kind: audit.ActorUnauthenticated}
 	target := audit.Target{Name: audit.TargetUnknownAccount}
 	for range 2 {
@@ -340,13 +398,19 @@ func TestShutdownFlushesPendingCountsAndStopsTimer(t *testing.T) {
 	svc.Shutdown(ctx)
 	rows := requireRowCount(t, pool, 2)
 	var summary testaudit.Row
+	total := 0
 	for _, row := range rows {
-		if row.RepeatCount == 2 {
+		total += row.RepeatCount
+		if row.CollapsedMinute != nil {
 			summary = row
 		}
 	}
-	if summary.ID == "" || summary.EventType != string(audit.TypeUserLogin) {
-		t.Fatalf("shutdown rows = %+v, want a summary with repeat count 2", rows)
+	if summary.ID == "" || summary.EventType != string(audit.TypeUserLogin) || summary.RepeatCount != 1 ||
+		!summary.CollapsedMinute.Equal(time.Date(2026, 1, 10, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("shutdown rows = %+v, want a summary with repeat count 1 and the collapsed minute", rows)
+	}
+	if total != 2 {
+		t.Errorf("sum(repeat_count) = %d, want 2 total occurrences", total)
 	}
 	// A second shutdown is harmless and writes nothing more.
 	svc.Shutdown(ctx)
@@ -387,14 +451,17 @@ func TestFailureCountsArePerReplica(t *testing.T) {
 	rows = requireRowCount(t, pool, 4)
 	summaries := 0
 	for _, row := range rows {
-		if row.RepeatCount == 2 {
+		if row.CollapsedMinute != nil {
 			summaries++
+			if row.RepeatCount != 1 {
+				t.Errorf("summary repeat_count = %d, want 1 repeat beyond the immediate row", row.RepeatCount)
+			}
 		} else if row.RepeatCount != 1 {
-			t.Errorf("row repeat_count = %d, want 1 or 2", row.RepeatCount)
+			t.Errorf("immediate row repeat_count = %d, want 1", row.RepeatCount)
 		}
 	}
 	if summaries != 2 {
-		t.Errorf("summaries = %d, want one count-2 summary per replica", summaries)
+		t.Errorf("summaries = %d, want one summary per replica", summaries)
 	}
 }
 
@@ -427,7 +494,12 @@ func TestWriteAPIClassifiesOutcomesAndRejectsInvalidEvents(t *testing.T) {
 	if err := svc.WriteFailure(ctx, nil); !errors.Is(err, audit.ErrInvalidEvent) {
 		t.Errorf("WriteFailure(nil) error = %v, want ErrInvalidEvent", err)
 	}
-	if strings.Contains(logs.String(), "not-an-ip") {
+	invalidIP := "leaked-invalid-ip-value"
+	invalid := loginFailure(audit.Actor{Kind: audit.ActorUnauthenticated}, audit.Target{Name: audit.TargetUnknownAccount}, invalidIP)
+	if err := svc.WriteFailure(ctx, invalid); !errors.Is(err, audit.ErrInvalidEvent) {
+		t.Errorf("WriteFailure(invalid client IP) error = %v, want ErrInvalidEvent", err)
+	}
+	if strings.Contains(logs.String(), invalidIP) {
 		t.Errorf("invalid event values leaked into logs: %s", logs.String())
 	}
 	requireRowCount(t, pool, 0)
@@ -484,5 +556,95 @@ func TestLeakMarkersCoverAuditRows(t *testing.T) {
 	}
 	if hit == "" {
 		t.Fatal("a planted marker written into an Audit Event row was not detected")
+	}
+}
+
+func TestWriteFailureRecoversWhenImmediateInsertFails(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("repeats after a transient failure are summarized together", func(t *testing.T) {
+		svc, pool, clock, logs := setupService(t, time.Date(2026, 1, 10, 10, 0, 10, 0, time.UTC), 365)
+		auditest.ForceInsertFailure(t, pool)
+		failure := loginFailure(audit.Actor{Kind: audit.ActorUnauthenticated}, audit.Target{Name: audit.TargetUnknownAccount}, "198.51.100.1")
+		if err := svc.WriteFailure(ctx, failure); err != nil {
+			t.Fatalf("WriteFailure() error = %v, want nil", err)
+		}
+		requireRowCount(t, pool, 0)
+		if !strings.Contains(logs.String(), "audit event write failed") {
+			t.Fatalf("logs = %s, want the failed immediate write logged", logs.String())
+		}
+		if _, err := pool.Exec(ctx, `DROP TRIGGER audit_test_fail_insert ON audit_log`); err != nil {
+			t.Fatalf("remove forced insert failure: %v", err)
+		}
+
+		clock.Advance(20 * time.Second)
+		if err := svc.WriteFailure(ctx, failure); err != nil {
+			t.Fatalf("second WriteFailure() error = %v", err)
+		}
+		requireRowCount(t, pool, 0)
+
+		clock.Set(time.Date(2026, 1, 10, 10, 1, 5, 0, time.UTC))
+		if err := svc.Tick(ctx); err != nil {
+			t.Fatalf("Tick() error = %v", err)
+		}
+		rows := requireRowCount(t, pool, 1)
+		minute := time.Date(2026, 1, 10, 10, 0, 0, 0, time.UTC)
+		if rows[0].RepeatCount != 2 || rows[0].CollapsedMinute == nil || !rows[0].CollapsedMinute.Equal(minute) || !rows[0].OccurredAt.Equal(minute) {
+			t.Fatalf("summary row = %+v, want repeat 2 covering both occurrences collapsed in %v", rows[0], minute)
+		}
+	})
+
+	t.Run("a single failed immediate write is recovered on shutdown", func(t *testing.T) {
+		svc, pool, _, _ := setupService(t, time.Date(2026, 1, 10, 10, 0, 10, 0, time.UTC), 365)
+		auditest.ForceInsertFailure(t, pool)
+		failure := loginFailure(audit.Actor{Kind: audit.ActorUnauthenticated}, audit.Target{Name: audit.TargetUnknownAccount}, "198.51.100.1")
+		if err := svc.WriteFailure(ctx, failure); err != nil {
+			t.Fatalf("WriteFailure() error = %v, want nil", err)
+		}
+		if _, err := pool.Exec(ctx, `DROP TRIGGER audit_test_fail_insert ON audit_log`); err != nil {
+			t.Fatalf("remove forced insert failure: %v", err)
+		}
+		svc.Shutdown(ctx)
+		rows := requireRowCount(t, pool, 1)
+		if rows[0].RepeatCount != 1 || rows[0].CollapsedMinute == nil {
+			t.Fatalf("summary row = %+v, want one occurrence recovered as a summary", rows[0])
+		}
+	})
+}
+
+func TestUserLockedOutPayloadMarshalsLockedUntilInUTC(t *testing.T) {
+	ctx := context.Background()
+	svc, pool, _, _ := setupService(t, time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC), 365)
+	zone := time.FixedZone("UTC+7", 7*60*60)
+	event := audit.UserLockedOut{
+		Snapshot: audit.Snapshot{
+			Outcome: audit.OutcomeSuccess,
+			Scope:   audit.Scope{Kind: audit.ScopeInstance},
+			Actor:   audit.Actor{Kind: audit.ActorUnauthenticated},
+			Target:  audit.Target{ID: testUserID, Name: "ada@example.com"},
+		},
+		FailedAttempts: 5,
+		LockedUntil:    time.Date(2026, 1, 15, 12, 5, 0, 0, zone),
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if err := svc.WriteChange(ctx, tx, event); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("WriteChange() error = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	rows := requireRowCount(t, pool, 1)
+	var payload struct {
+		LockedUntil string `json:"locked_until"`
+	}
+	if err := json.Unmarshal([]byte(rows[0].Payload), &payload); err != nil {
+		t.Fatalf("decode payload %s: %v", rows[0].Payload, err)
+	}
+	if payload.LockedUntil != "2026-01-15T05:05:00Z" {
+		t.Errorf("payload locked_until = %q, want 2026-01-15T05:05:00Z (UTC)", payload.LockedUntil)
 	}
 }

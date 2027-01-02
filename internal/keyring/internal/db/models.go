@@ -30,6 +30,7 @@ type AuditLog struct {
 	UserAgent       pgtype.Text
 	CredentialType  pgtype.Text
 	RepeatCount     int32
+	CollapsedMinute pgtype.Timestamptz
 	Payload         []byte
 }
 
