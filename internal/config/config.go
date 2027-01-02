@@ -3,6 +3,8 @@ package config
 
 import (
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net"
@@ -22,6 +24,7 @@ import (
 const (
 	envDatabaseURL            = "SCYTALE_DATABASE_URL"
 	envMigrateDatabaseURL     = "SCYTALE_MIGRATE_DATABASE_URL"
+	envRootKey                = "SCYTALE_ROOT_KEY" //nolint:gosec // setting name, not a credential value
 	envPublicURL              = "SCYTALE_PUBLIC_URL"
 	envBootstrapToken         = "SCYTALE_BOOTSTRAP_TOKEN" //nolint:gosec // setting name, not a credential value
 	envCookieSecure           = "SCYTALE_COOKIE_SECURE"
@@ -43,12 +46,15 @@ const (
 	fileSuffix                = "_FILE"
 	envPrefix                 = "SCYTALE_"
 	verifyFull                = "verify-full"
+	rootKeyBytes              = 32
 )
 
 // Config is the validated server configuration. Secret settings use
 // redact.Value so formatting or logging a Config never prints them.
 type Config struct {
-	DatabaseURL        redact.Value
+	DatabaseURL redact.Value
+	// RootKey holds the decoded 32 Root Key bytes as a redacted value.
+	RootKey            redact.Value
 	PublicURL          *url.URL
 	BootstrapToken     redact.Value
 	CookieSecure       bool
@@ -94,6 +100,8 @@ var knownNames = map[string]struct{}{
 	envDatabaseURL + fileSuffix:        {},
 	envMigrateDatabaseURL:              {},
 	envMigrateDatabaseURL + fileSuffix: {},
+	envRootKey:                         {},
+	envRootKey + fileSuffix:            {},
 	envPublicURL:                       {},
 	envBootstrapToken:                  {},
 	envBootstrapToken + fileSuffix:     {},
@@ -185,6 +193,70 @@ func (e *environment) resolve(name string, sensitive bool) (string, bool) {
 	return strings.TrimRight(string(data), "\r\n"), true
 }
 
+// resolveRootKey decodes SCYTALE_ROOT_KEY (32 bytes as hex or base64) or
+// SCYTALE_ROOT_KEY_FILE (32 raw bytes, or hex/base64 text). Both forms set is
+// the usual both-forms error. The decoded bytes are stored in a redact.Value
+// and never appear in an error.
+func (e *environment) resolveRootKey() (redact.Value, bool) {
+	direct, hasDirect := e.values[envRootKey]
+	filePath, hasFile := e.values[envRootKey+fileSuffix]
+	if hasDirect && hasFile {
+		e.addProblem("%s: set either %s or %s, not both", envRootKey, envRootKey, envRootKey+fileSuffix)
+		return redact.Value{}, false
+	}
+	if hasDirect {
+		if direct == "" {
+			e.addProblem("%s is required", envRootKey)
+			return redact.Value{}, false
+		}
+		raw, ok := parseRootKeyText(direct)
+		if !ok {
+			e.addProblem("%s: must be 32 bytes encoded as hex or base64", envRootKey)
+			return redact.Value{}, false
+		}
+		return redact.New(string(raw)), true
+	}
+	if !hasFile {
+		return redact.Value{}, false
+	}
+	data, err := e.readFile(filePath)
+	if err != nil {
+		e.addProblem("%s: cannot read the file named by %s", envRootKey+fileSuffix, envRootKey+fileSuffix)
+		return redact.Value{}, false
+	}
+	raw, ok := parseRootKeyFile(data)
+	if !ok {
+		e.addProblem("%s: must hold 32 raw bytes, or 32 bytes encoded as hex or base64", envRootKey+fileSuffix)
+		return redact.Value{}, false
+	}
+	return redact.New(string(raw)), true
+}
+
+// parseRootKeyText decodes 32 bytes encoded as hex or base64 text.
+func parseRootKeyText(text string) ([]byte, bool) {
+	if len(text) == 2*rootKeyBytes {
+		if raw, err := hex.DecodeString(text); err == nil && len(raw) == rootKeyBytes {
+			return raw, true
+		}
+	}
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		if raw, err := encoding.DecodeString(text); err == nil && len(raw) == rootKeyBytes {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+// parseRootKeyFile accepts a file holding exactly 32 raw bytes, or hex/base64
+// text with optional surrounding whitespace and trailing newline. Raw bytes win
+// when the file is exactly 32 bytes long.
+func parseRootKeyFile(data []byte) ([]byte, bool) {
+	if len(data) == rootKeyBytes {
+		return append([]byte(nil), data...), true
+	}
+	return parseRootKeyText(strings.TrimSpace(string(data)))
+}
+
 // warnings combines the given warnings with unknown-setting warnings, sorted.
 func (e *environment) warnings(others ...string) []string {
 	warnings := slices.Clone(others)
@@ -234,6 +306,12 @@ func ParseServer(environ []string, readFile func(string) ([]byte, error)) (Confi
 	// server does not use it, and the migrate command validates only its own
 	// settings. Keeping both spellings in knownNames avoids a false unknown
 	// warning.
+
+	if value, ok := env.resolveRootKey(); ok {
+		cfg.RootKey = value
+	} else if !present(values, envRootKey) && !present(values, envRootKey+fileSuffix) {
+		addProblem("%s is required", envRootKey)
+	}
 
 	if value, ok := resolve(envCookieSecure, false); ok {
 		parsed, err := strconv.ParseBool(value)

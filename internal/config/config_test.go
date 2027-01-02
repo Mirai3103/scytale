@@ -1,6 +1,9 @@
 package config_test
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,14 +20,17 @@ import (
 )
 
 const (
-	baseDB     = "postgres://scytale:postgres@localhost:5432/scytale?sslmode=disable" //nolint:gosec // test fixture, not a real credential
-	basePublic = "https://scytale.example.com"
-	secret     = "TOP-SECRET-VALUE-do-not-print"
+	baseDB          = "postgres://scytale:postgres@localhost:5432/scytale?sslmode=disable" //nolint:gosec // test fixture, not a real credential
+	basePublic      = "https://scytale.example.com"
+	secret          = "TOP-SECRET-VALUE-do-not-print"
+	testRootKeyHex  = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	otherRootKeyHex = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
 )
 
 func baseEnv(extra ...string) []string {
 	return append([]string{
 		"SCYTALE_DATABASE_URL=" + baseDB,
+		"SCYTALE_ROOT_KEY=" + testRootKeyHex,
 		"SCYTALE_PUBLIC_URL=" + basePublic,
 	}, extra...)
 }
@@ -52,6 +58,9 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if cfg.DatabaseURL.Reveal() != baseDB {
 		t.Errorf("DatabaseURL = %q, want base URL", cfg.DatabaseURL.Reveal())
+	}
+	if got := hex.EncodeToString([]byte(cfg.RootKey.Reveal())); got != testRootKeyHex {
+		t.Errorf("RootKey = %s, want decoded 32 bytes", got)
 	}
 	if cfg.PublicURL == nil || cfg.PublicURL.String() != basePublic {
 		t.Errorf("PublicURL = %v, want %s", cfg.PublicURL, basePublic)
@@ -96,6 +105,8 @@ func TestParseReportsAllProblemsAtOnceWithoutValues(t *testing.T) {
 		"SCYTALE_WEB_SESSION_MAX_TTL=" + secret,
 		"SCYTALE_BOOTSTRAP_TOKEN=" + secret,
 		"SCYTALE_BOOTSTRAP_TOKEN_FILE=/does/not/matter",
+		"SCYTALE_ROOT_KEY=" + secret,
+		"SCYTALE_ROOT_KEY_FILE=/does/not/matter",
 	}
 	_, _, err := config.ParseServer(env, noFiles(t))
 	if err == nil {
@@ -115,6 +126,7 @@ func TestParseReportsAllProblemsAtOnceWithoutValues(t *testing.T) {
 		"SCYTALE_WEB_SESSION_IDLE_TTL",
 		"SCYTALE_WEB_SESSION_MAX_TTL",
 		"SCYTALE_BOOTSTRAP_TOKEN",
+		"SCYTALE_ROOT_KEY",
 	} {
 		if !strings.Contains(msg, name) {
 			t.Errorf("error %q does not name %s", msg, name)
@@ -144,6 +156,9 @@ func TestParseRequiresDatabaseAndPublicURL(t *testing.T) {
 	if !strings.Contains(msg, "SCYTALE_PUBLIC_URL is required") {
 		t.Errorf("error %q does not say public URL is required", msg)
 	}
+	if !strings.Contains(msg, "SCYTALE_ROOT_KEY is required") {
+		t.Errorf("error %q does not say Root Key is required", msg)
+	}
 }
 
 func TestParseRejectsBothDirectAndFileForms(t *testing.T) {
@@ -151,14 +166,17 @@ func TestParseRejectsBothDirectAndFileForms(t *testing.T) {
 		"SCYTALE_DATABASE_URL_FILE="+secret,
 		"SCYTALE_BOOTSTRAP_TOKEN="+secret,
 		"SCYTALE_BOOTSTRAP_TOKEN_FILE="+secret,
+		"SCYTALE_ROOT_KEY_FILE="+secret,
 	)
 	_, _, err := parse(t, env)
 	if err == nil {
 		t.Fatal("Parse() error = nil, want error")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "SCYTALE_DATABASE_URL") || !strings.Contains(msg, "SCYTALE_BOOTSTRAP_TOKEN") {
-		t.Errorf("error %q does not name both conflicting settings", msg)
+	for _, setting := range []string{"SCYTALE_DATABASE_URL", "SCYTALE_BOOTSTRAP_TOKEN", "SCYTALE_ROOT_KEY"} {
+		if !strings.Contains(msg, setting) {
+			t.Errorf("error %q does not name both conflicting forms of %s", msg, setting)
+		}
 	}
 	if strings.Contains(msg, secret) || strings.Contains(msg, baseDB) {
 		t.Errorf("error %q leaks a setting value", msg)
@@ -178,6 +196,7 @@ func TestParseFileVariants(t *testing.T) {
 	tokenPath := write("token", "file-token\n")
 	cfg, warnings, err := config.ParseServer([]string{
 		"SCYTALE_DATABASE_URL_FILE=" + dbPath,
+		"SCYTALE_ROOT_KEY=" + testRootKeyHex,
 		"SCYTALE_PUBLIC_URL=" + basePublic,
 		"SCYTALE_BOOTSTRAP_TOKEN_FILE=" + tokenPath,
 	}, os.ReadFile)
@@ -454,6 +473,7 @@ func TestParseMigrateDatabaseConnectionWarning(t *testing.T) {
 func TestParseAcceptsPoolOnlyOptions(t *testing.T) {
 	cfg, warnings, err := parse(t, []string{
 		"SCYTALE_DATABASE_URL=postgres://scytale:postgres@localhost:5432/scytale?sslmode=disable&pool_max_conns=5",
+		"SCYTALE_ROOT_KEY=" + testRootKeyHex,
 		"SCYTALE_PUBLIC_URL=" + basePublic,
 	})
 	if err != nil {
@@ -523,6 +543,7 @@ func TestParseDatabaseConnectionWarning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, warnings, err := parse(t, []string{
 				"SCYTALE_DATABASE_URL=" + tc.url,
+				"SCYTALE_ROOT_KEY=" + testRootKeyHex,
 				"SCYTALE_PUBLIC_URL=" + basePublic,
 			})
 			if err != nil {
@@ -565,6 +586,7 @@ func TestParsePublicURLRules(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := []string{
 				"SCYTALE_DATABASE_URL=" + baseDB,
+				"SCYTALE_ROOT_KEY=" + testRootKeyHex,
 				"SCYTALE_PUBLIC_URL=" + tc.publicURL,
 			}
 			if tc.cookieSecure != "" {
@@ -679,7 +701,7 @@ func TestParseRejectsInvalidValues(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := baseEnv(tc.env)
 			if strings.HasPrefix(tc.env, "SCYTALE_DATABASE_URL=") {
-				env = []string{tc.env, "SCYTALE_PUBLIC_URL=" + basePublic}
+				env = []string{tc.env, "SCYTALE_ROOT_KEY=" + testRootKeyHex, "SCYTALE_PUBLIC_URL=" + basePublic}
 			}
 			_, _, err := parse(t, env)
 			if err == nil {
@@ -717,6 +739,7 @@ func TestConfigFormattingNeverPrintsSecrets(t *testing.T) {
 		"SCYTALE_DATABASE_URL=" + database,
 		"SCYTALE_PUBLIC_URL=" + basePublic,
 		"SCYTALE_BOOTSTRAP_TOKEN=" + markers.Token,
+		"SCYTALE_ROOT_KEY=" + hex.EncodeToString(markers.RootKey),
 	})
 	if err != nil {
 		t.Fatalf("Parse() error = %v", err)
@@ -750,6 +773,7 @@ func TestBootstrapTokenRequiredFollowsPublicURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := []string{
 				"SCYTALE_DATABASE_URL=" + baseDB,
+				"SCYTALE_ROOT_KEY=" + testRootKeyHex,
 				"SCYTALE_PUBLIC_URL=" + tc.publicURL,
 			}
 			if tc.cookie != "" {
@@ -770,5 +794,175 @@ func TestTestDatabaseURLReadsEnvironment(t *testing.T) {
 	t.Setenv("SCYTALE_TEST_DATABASE_URL", "postgres://example/test")
 	if got := config.TestDatabaseURL(); got != "postgres://example/test" {
 		t.Errorf("TestDatabaseURL() = %q", got)
+	}
+}
+
+func TestParseRootKeyFormats(t *testing.T) {
+	raw := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f}
+	hexLower := hex.EncodeToString(raw)
+	hexUpper := strings.ToUpper(hexLower)
+	base64Padded := base64.StdEncoding.EncodeToString(raw)
+	base64Raw := base64.RawStdEncoding.EncodeToString(raw)
+
+	dir := t.TempDir()
+	writeFile := func(name string, content []byte) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	rawKeyEndingNewline := append(bytes.Repeat([]byte{0x5a}, 31), '\n')
+	baseEnvWithoutRootKey := func(extra ...string) []string {
+		env := []string{
+			"SCYTALE_DATABASE_URL=" + baseDB,
+			"SCYTALE_PUBLIC_URL=" + basePublic,
+		}
+		return append(env, extra...)
+	}
+
+	tests := []struct {
+		name string
+		env  []string
+		want []byte
+	}{
+		{"direct hex lower", baseEnvWithoutRootKey("SCYTALE_ROOT_KEY=" + hexLower), raw},
+		{"direct hex upper", baseEnvWithoutRootKey("SCYTALE_ROOT_KEY=" + hexUpper), raw},
+		{"direct base64 padded", baseEnvWithoutRootKey("SCYTALE_ROOT_KEY=" + base64Padded), raw},
+		{"direct base64 unpadded", baseEnvWithoutRootKey("SCYTALE_ROOT_KEY=" + base64Raw), raw},
+		{"file raw 32 bytes", baseEnvWithoutRootKey("SCYTALE_ROOT_KEY_FILE=" + writeFile("raw", raw)), raw},
+		{"file raw 32 bytes ending newline", baseEnvWithoutRootKey("SCYTALE_ROOT_KEY_FILE=" + writeFile("raw-newline", rawKeyEndingNewline)), rawKeyEndingNewline},
+		{"file hex text", baseEnvWithoutRootKey("SCYTALE_ROOT_KEY_FILE=" + writeFile("hex", []byte(hexLower+"\n"))), raw},
+		{"file base64 text", baseEnvWithoutRootKey("SCYTALE_ROOT_KEY_FILE=" + writeFile("base64", []byte(base64Padded+"\n"))), raw},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, warnings, err := config.ParseServer(tc.env, os.ReadFile)
+			if err != nil {
+				t.Fatalf("ParseServer() error = %v", err)
+			}
+			if len(warnings) != 0 {
+				t.Errorf("warnings = %v, want none", warnings)
+			}
+			if !bytes.Equal([]byte(cfg.RootKey.Reveal()), tc.want) {
+				t.Errorf("RootKey = %x, want %x", []byte(cfg.RootKey.Reveal()), tc.want)
+			}
+		})
+	}
+}
+
+func TestParseRootKeyErrorsNeverPrintKeyMaterial(t *testing.T) {
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	dir := t.TempDir()
+	malformedFile := filepath.Join(dir, "malformed")
+	if err := os.WriteFile(malformedFile, []byte("not-a-root-key-"+hex.EncodeToString(markers.RootKey)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shortFile := filepath.Join(dir, "short")
+	if err := os.WriteFile(shortFile, markers.RootKey[:31], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrongLengthHex := hex.EncodeToString(markers.RootKey)[:62]
+	wrongLengthBase64 := base64.StdEncoding.EncodeToString(markers.RootKey[:31])
+	malformed := "zzzz-" + hex.EncodeToString(markers.RootKey)
+
+	tests := []struct {
+		name    string
+		env     []string
+		wantSet string
+		wantMsg string
+	}{
+		{
+			name:    "missing",
+			env:     []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_PUBLIC_URL=" + basePublic},
+			wantSet: "SCYTALE_ROOT_KEY",
+			wantMsg: "SCYTALE_ROOT_KEY is required",
+		},
+		{
+			name: "both forms",
+			env: []string{
+				"SCYTALE_DATABASE_URL=" + baseDB,
+				"SCYTALE_PUBLIC_URL=" + basePublic,
+				"SCYTALE_ROOT_KEY=" + hex.EncodeToString(markers.RootKey),
+				"SCYTALE_ROOT_KEY_FILE=" + malformedFile,
+			},
+			wantSet: "SCYTALE_ROOT_KEY",
+			wantMsg: "not both",
+		},
+		{
+			name:    "empty direct",
+			env:     []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_PUBLIC_URL=" + basePublic, "SCYTALE_ROOT_KEY="},
+			wantSet: "SCYTALE_ROOT_KEY",
+			wantMsg: "required",
+		},
+		{
+			name:    "wrong length hex",
+			env:     []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_PUBLIC_URL=" + basePublic, "SCYTALE_ROOT_KEY=" + wrongLengthHex},
+			wantSet: "SCYTALE_ROOT_KEY",
+			wantMsg: "32 bytes",
+		},
+		{
+			name:    "wrong length base64",
+			env:     []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_PUBLIC_URL=" + basePublic, "SCYTALE_ROOT_KEY=" + wrongLengthBase64},
+			wantSet: "SCYTALE_ROOT_KEY",
+			wantMsg: "32 bytes",
+		},
+		{
+			name:    "malformed direct",
+			env:     []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_PUBLIC_URL=" + basePublic, "SCYTALE_ROOT_KEY=" + malformed},
+			wantSet: "SCYTALE_ROOT_KEY",
+			wantMsg: "32 bytes",
+		},
+		{
+			name:    "unreadable file",
+			env:     []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_PUBLIC_URL=" + basePublic, "SCYTALE_ROOT_KEY_FILE=" + filepath.Join(dir, "missing-"+hex.EncodeToString(markers.RootKey))},
+			wantSet: "SCYTALE_ROOT_KEY_FILE",
+			wantMsg: "cannot read",
+		},
+		{
+			name:    "malformed file",
+			env:     []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_PUBLIC_URL=" + basePublic, "SCYTALE_ROOT_KEY_FILE=" + malformedFile},
+			wantSet: "SCYTALE_ROOT_KEY_FILE",
+			wantMsg: "must hold 32 raw bytes",
+		},
+		{
+			name:    "short raw file",
+			env:     []string{"SCYTALE_DATABASE_URL=" + baseDB, "SCYTALE_PUBLIC_URL=" + basePublic, "SCYTALE_ROOT_KEY_FILE=" + shortFile},
+			wantSet: "SCYTALE_ROOT_KEY_FILE",
+			wantMsg: "must hold 32 raw bytes",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := config.ParseServer(tc.env, os.ReadFile)
+			if err == nil {
+				t.Fatal("ParseServer() error = nil, want Root Key error")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.wantSet) || !strings.Contains(msg, tc.wantMsg) {
+				t.Errorf("error %q does not contain %q and %q", msg, tc.wantSet, tc.wantMsg)
+			}
+			checker.Check(t, "Root Key configuration error", msg)
+		})
+	}
+}
+
+func TestParseReportsRootKeyAndOtherProblemsTogether(t *testing.T) {
+	_, _, err := config.ParseServer([]string{
+		"SCYTALE_DATABASE_URL=not-a-url",
+		"SCYTALE_PUBLIC_URL=not a url",
+		"SCYTALE_ROOT_KEY=too-short",
+	}, os.ReadFile)
+	if err == nil {
+		t.Fatal("ParseServer() error = nil, want multiple problems")
+	}
+	msg := err.Error()
+	for _, setting := range []string{"SCYTALE_DATABASE_URL", "SCYTALE_PUBLIC_URL", "SCYTALE_ROOT_KEY"} {
+		if !strings.Contains(msg, setting) {
+			t.Errorf("error %q does not name %s", msg, setting)
+		}
 	}
 }

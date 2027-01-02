@@ -19,6 +19,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/identity"
+	"github.com/Mirai3103/scytale/internal/keyring"
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/webui"
@@ -42,31 +43,37 @@ const (
 var version = "dev"
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string, output io.Writer) int {
+func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "migrate":
 			if len(args) > 1 {
-				logging.New(output, slog.LevelError).Error("unexpected arguments for migrate")
+				logging.New(stderr, slog.LevelError).Error("unexpected arguments for migrate")
 				return 2
 			}
-			return runMigrate(output)
+			return runMigrate(stderr)
+		case "generate-root-key":
+			if len(args) > 1 {
+				logging.New(stderr, slog.LevelError).Error("unexpected arguments for generate-root-key")
+				return 2
+			}
+			return runGenerateRootKey(stdout, stderr)
 		default:
-			logging.New(output, slog.LevelError).Error("unknown command: expected no arguments or migrate")
+			logging.New(stderr, slog.LevelError).Error("unknown command: expected no arguments, migrate or generate-root-key")
 			return 2
 		}
 	}
 
 	release, err := postgres.ParseRelease(version)
 	if err != nil {
-		logging.New(output, slog.LevelError).Error("invalid build version", slog.String("error", err.Error()))
+		logging.New(stderr, slog.LevelError).Error("invalid build version", slog.String("error", err.Error()))
 		return 1
 	}
 	cfg, warnings, err := config.LoadServer()
-	logger := logging.New(output, cfg.LogLevel)
+	logger := logging.New(stderr, cfg.LogLevel)
 	for _, warning := range warnings {
 		logger.Warn("configuration warning", slog.String("warning", warning))
 	}
@@ -80,6 +87,21 @@ func run(args []string, output io.Writer) int {
 
 	if err := serve(release, cfg, logger, signals, postgres.Migrate, drainPeriod, inflightTimeout); err != nil {
 		logger.Error("server error", slog.String("error", err.Error()))
+		return 1
+	}
+	return 0
+}
+
+// runGenerateRootKey prints a new Root Key in canonical base64 to stdout and
+// nothing else. It reads no configuration and stores nothing.
+func runGenerateRootKey(stdout, stderr io.Writer) int {
+	key, err := keyring.GenerateRootKey()
+	if err != nil {
+		logging.New(stderr, slog.LevelError).Error("generate Root Key error", slog.String("error", err.Error()))
+		return 1
+	}
+	if _, err := fmt.Fprintln(stdout, key); err != nil {
+		logging.New(stderr, slog.LevelError).Error("write Root Key error", slog.String("error", err.Error()))
 		return 1
 	}
 	return 0
@@ -129,6 +151,11 @@ func serve(
 		return fmt.Errorf("open database pool: %w", err)
 	}
 	defer pool.Close()
+
+	deks, err := newKeyringService(cfg, pool)
+	if err != nil {
+		return err
+	}
 
 	health := httpapi.NewHealth(func(ctx context.Context) error {
 		if err := pool.Ping(ctx); err != nil {
@@ -192,7 +219,10 @@ func serve(
 		}
 	}()
 
-	startupErr := applyStartup(startupCtx, cfg, release, pool, migrate)
+	startupErr := applyStartup(startupCtx, cfg, release, pool, migrate, func(ctx context.Context) error {
+		_, err := deks.EnsureSystemDEK(ctx)
+		return err
+	})
 	switch {
 	case startupErr != nil && !shutdownRequested.Load():
 		_ = srv.Close()
@@ -248,13 +278,15 @@ func logServeError(logger *slog.Logger, err error) {
 // applyStartup checks the schema against this build and, when auto-migration
 // is enabled, applies migrations only if the schema is behind. A schema ahead
 // of this build or requiring a newer release is refused with or without
-// auto-migration.
+// auto-migration. After the schema is usable it runs ensureSystemDEK under the
+// keyring lock; readiness is only marked after that returns.
 func applyStartup(
 	ctx context.Context,
 	cfg config.Config,
 	release postgres.Release,
 	pool *pgxpool.Pool,
 	migrate func(context.Context, *pgxpool.Pool) error,
+	ensureSystemDEK func(context.Context) error,
 ) error {
 	if err := pool.Ping(ctx); err != nil {
 		return fmt.Errorf("connect to database: %w", err)
@@ -265,25 +297,41 @@ func applyStartup(
 	}
 	switch info.State {
 	case postgres.SchemaStateCurrent, postgres.SchemaStateCompatibleAhead:
-		return nil
 	case postgres.SchemaStateBehind:
 		if !cfg.AutoMigrate {
 			return errors.New(`database schema is out of date and automatic migration is disabled; run "scytale-server migrate" to apply migrations`)
 		}
+		if err := migrate(ctx, pool); err != nil {
+			return fmt.Errorf("migrate database: %w", err)
+		}
+		info, err = postgres.InspectSchema(ctx, pool, release)
+		if err != nil {
+			return fmt.Errorf("check database schema: %w", err)
+		}
+		if err := usableSchemaError(info, release); err != nil {
+			return fmt.Errorf("database schema is not usable after migration: %w", err)
+		}
 	case postgres.SchemaStateAhead, postgres.SchemaStateNeedsNewerRelease:
 		return incompatibleSchemaError(info, release)
 	}
-	if err := migrate(ctx, pool); err != nil {
-		return fmt.Errorf("migrate database: %w", err)
-	}
-	info, err = postgres.InspectSchema(ctx, pool, release)
-	if err != nil {
-		return fmt.Errorf("check database schema: %w", err)
-	}
-	if err := usableSchemaError(info, release); err != nil {
-		return fmt.Errorf("database schema is not usable after migration: %w", err)
+	if err := ensureSystemDEK(ctx); err != nil {
+		return fmt.Errorf("ensure System DEK: %w", err)
 	}
 	return nil
+}
+
+// newKeyringService builds the keyring service from the validated Root Key
+// bytes and the local KeyWrapper.
+func newKeyringService(cfg config.Config, pool *pgxpool.Pool) (*keyring.Service, error) {
+	rootKey, err := keyring.NewRootKey([]byte(cfg.RootKey.Reveal()))
+	if err != nil {
+		return nil, fmt.Errorf("parse Root Key: %w", err)
+	}
+	wrapper, err := keyring.NewLocalKeyWrapper(rootKey)
+	if err != nil {
+		return nil, fmt.Errorf("build KeyWrapper: %w", err)
+	}
+	return keyring.New(pool, wrapper, keyring.Options{}), nil
 }
 
 // usableSchemaError reports whether the running server may use the schema:

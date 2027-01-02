@@ -8,6 +8,15 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type Dek struct {
+	ID         pgtype.UUID
+	Purpose    string
+	KekID      string
+	DekVersion int64
+	WrappedDek []byte
+	CreatedAt  pgtype.Timestamptz
+}
+
 type Instance struct {
 	ID            pgtype.UUID
 	InitializedAt pgtype.Timestamptz

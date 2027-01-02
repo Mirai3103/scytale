@@ -228,8 +228,10 @@ func databaseBeforeSchemaReleaseForTest(t *testing.T) string {
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatalf("Migrate() error = %v", err)
 	}
-	if _, err := pool.Exec(ctx, `DROP TABLE schema_release`); err != nil {
-		t.Fatalf("drop schema_release: %v", err)
+	for _, table := range []string{"schema_release", "deks"} {
+		if _, err := pool.Exec(ctx, `DROP TABLE `+table); err != nil {
+			t.Fatalf("drop %s: %v", table, err)
+		}
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM goose_db_version WHERE version_id >= 3`); err != nil {
 		t.Fatalf("remove migration 3 and later records: %v", err)
