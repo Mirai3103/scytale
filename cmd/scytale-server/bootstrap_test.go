@@ -231,8 +231,8 @@ func TestBinaryBootstrapCommand(t *testing.T) {
 			t.Fatalf("bootstrap --password exit = %d, want 2; stderr: %s", code, stderr)
 		}
 		entry := bootstrapLogEntry(t, stderr, "invalid arguments for bootstrap")
-		if !strings.Contains(entry.Error, "unknown flag: --password") {
-			t.Errorf("error = %q, want it to name the unknown --password flag", entry.Error)
+		if !strings.Contains(entry.Error, "the password is never accepted as a flag") {
+			t.Errorf("error = %q, want it to say the password is never accepted as a flag", entry.Error)
 		}
 		checker.CheckAll(t, "bootstrap output", stdout, stderr)
 		if postgresInitialized(t, databaseURL) {
@@ -286,7 +286,7 @@ func TestBinaryBootstrapCommand(t *testing.T) {
 			want   string
 			stdin  bool
 		}{
-			{name: "too short", suffix: "tinyPW12345", want: "at least 12"},
+			{name: "too short", want: "at least 12"},
 			{name: "too long", suffix: strings.Repeat("p", 129), want: "at most 128"},
 			{name: "control character", suffix: "\tinside", want: "control characters", stdin: true},
 			{name: "invalid UTF-8", suffix: string([]byte{0xff}), want: "UTF-8", stdin: true},
@@ -295,10 +295,13 @@ func TestBinaryBootstrapCommand(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				databaseURL := testdb.URL(t)
 				markers := testleak.NewMarkers(t)
-				checker := testleak.NewChecker(markers)
 				password := markers.Password + tc.suffix
+				checker := testleak.NewChecker(markers)
 				if tc.name == "too short" {
-					password = tc.suffix
+					// Keep the password under the 12-character minimum and unique
+					// to this run, then scan for it in raw and encoded forms.
+					password = markers.Token[:10]
+					checker = testleak.NewChecker(testleak.Markers{Password: password})
 				}
 				var (
 					code   int
@@ -473,9 +476,15 @@ func TestBinaryBootstrapMalformedFlagsNeverEchoValues(t *testing.T) {
 		{name: "triple dash flag with value", args: append(append([]string{}, valid...), "---password="+markers.Password), want: "invalid flag syntax"},
 		{name: "triple dash flag without value", args: append(append([]string{}, valid...), "---"+markers.Token), want: "invalid flag syntax"},
 		{name: "equals sign before the flag name", args: append(append([]string{}, valid...), "-="+markers.Password), want: "invalid flag syntax"},
-		{name: "unknown long flag with value", args: append(append([]string{}, valid...), "--password="+markers.Password), want: "unknown flag: --password"},
-		{name: "unknown short flag with value", args: append(append([]string{}, valid...), "-password="+markers.Password), want: "unknown flag: --password"},
-		{name: "unknown flag name only", args: append(append([]string{}, valid...), "--password"), want: "unknown flag: --password"},
+		{name: "unknown long flag with value", args: append(append([]string{}, valid...), "--password="+markers.Password), want: "the password is never accepted as a flag"},
+		{name: "unknown short flag with value", args: append(append([]string{}, valid...), "-password="+markers.Password), want: "the password is never accepted as a flag"},
+		{name: "unknown flag name only", args: append(append([]string{}, valid...), "--password"), want: "the password is never accepted as a flag"},
+		{name: "single dash attached password", args: append(append([]string{}, valid...), "-p"+markers.Password), want: "unknown flag for bootstrap"},
+		{name: "single dash attached unknown flag", args: append(append([]string{}, valid...), "-x"+markers.Token), want: "unknown flag for bootstrap"},
+		{name: "single dash letter only", args: append(append([]string{}, valid...), "-p"), want: "unknown flag for bootstrap"},
+		{name: "single dash attached equals value", args: append(append([]string{}, valid...), "-p="+markers.Password), want: "unknown flag for bootstrap"},
+		{name: "unknown long flag with token name", args: append(append([]string{}, valid...), "--"+markers.Token+"="+markers.Password), want: "unknown flag for bootstrap"},
+		{name: "unknown flag before a value", args: append(append([]string{}, valid...), "--"+markers.Token, markers.Password), want: "unknown flag for bootstrap"},
 		{name: "unexpected argument after boolean flag", args: append(append([]string{}, valid...), "--password-stdin", markers.Password), want: "unexpected arguments for bootstrap"},
 		{name: "missing flag argument", args: []string{"bootstrap", "--name"}, want: "flag needs an argument: --name"},
 		{name: "argument after terminator", args: append(append([]string{}, valid...), "--", markers.Token), want: "unexpected arguments for bootstrap"},

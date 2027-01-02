@@ -113,12 +113,8 @@ func (s *Service) CreateMembership(ctx context.Context, tx pgx.Tx, in CreateMemb
 	}
 	queries := db.New(tx)
 	roleIDs := make([]pgtype.UUID, 0, len(in.RoleSlugs))
-	seen := make(map[string]struct{}, len(in.RoleSlugs))
+	seen := make(map[pgtype.UUID]struct{}, len(in.RoleSlugs))
 	for _, slug := range in.RoleSlugs {
-		if _, duplicate := seen[slug]; duplicate {
-			continue
-		}
-		seen[slug] = struct{}{}
 		roleID, err := queries.GetOrganizationRoleBySlug(ctx, db.GetOrganizationRoleBySlugParams{
 			OrganizationID: pgtype.UUID{Bytes: orgID, Valid: true},
 			Slug:           slug,
@@ -129,6 +125,13 @@ func (s *Service) CreateMembership(ctx context.Context, tx pgx.Tx, in CreateMemb
 			}
 			return "", fmt.Errorf("read organization role: %w", err)
 		}
+		// Role slugs match case-insensitively, so deduplicate by the resolved
+		// Role ID: "admin" and "ADMIN" name the same Role and must create one
+		// link instead of colliding on the primary key.
+		if _, duplicate := seen[roleID]; duplicate {
+			continue
+		}
+		seen[roleID] = struct{}{}
 		roleIDs = append(roleIDs, roleID)
 	}
 	membershipID, err := uuid.NewV7()

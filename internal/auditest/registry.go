@@ -35,6 +35,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/redact"
 	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/Mirai3103/scytale/internal/testaudit"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -61,7 +62,9 @@ type Entry struct {
 	// setup error fails the test; it is never counted as a rolled-back change.
 	Setup func(ctx context.Context, env Env) error
 	// Run invokes the real producer with Audit Event inserts forced to fail.
-	// It must return the producer's error (the rolled-back change).
+	// It must return the producer's error (the rolled-back change), and the
+	// suite requires that error to be the forced Audit Event insert failure for
+	// this event type, so a producer that fails earlier cannot pass.
 	Run func(ctx context.Context, env Env) error
 	// Verify checks that nothing from the change committed.
 	Verify func(ctx context.Context, env Env) error
@@ -164,7 +167,7 @@ func ForceInsertFailure(t *testing.T, pool *pgxpool.Pool, eventType audit.EventT
 		`CREATE OR REPLACE FUNCTION audit_test_fail_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 		 BEGIN
 		   IF NEW.event_type = TG_ARGV[0] THEN
-		     RAISE EXCEPTION 'audit insert forced to fail by the audited-change failure suite for %', NEW.event_type;
+		     RAISE EXCEPTION ` + sqlLiteral(forcedInsertFailurePrefix+"%") + `, NEW.event_type;
 		   END IF;
 		   RETURN NEW;
 		 END $$`,
@@ -176,6 +179,23 @@ func ForceInsertFailure(t *testing.T, pool *pgxpool.Pool, eventType audit.EventT
 			t.Fatalf("install forced audit insert failure: %v", err)
 		}
 	}
+}
+
+// forcedInsertFailurePrefix begins the exception message the trigger installed
+// by ForceInsertFailure raises for its event type. The trigger formats the
+// message as this prefix followed by NEW.event_type.
+const forcedInsertFailurePrefix = "audit insert forced to fail by the audited-change failure suite for "
+
+// IsForcedInsertFailure reports whether err is the exception raised by the
+// trigger ForceInsertFailure installed for eventType. The audited-change
+// failure suite requires every registered case to fail with this error, so a
+// producer that fails earlier (validation, lookup or miswiring) cannot pass as
+// a rolled-back change.
+func IsForcedInsertFailure(err error, eventType audit.EventType) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) &&
+		pgErr.Code == "P0001" &&
+		pgErr.Message == forcedInsertFailurePrefix+string(eventType)
 }
 
 // sqlLiteral quotes a string as a PostgreSQL string literal.

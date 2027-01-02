@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"testing"
+	"time"
 
 	"github.com/UserExistsError/conpty"
 )
@@ -52,6 +54,19 @@ func (s *windowsPromptSession) wait(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	return int(exitCode), nil
+}
+
+// drainAndClose closes the pseudo console first because ConPty.Read stays
+// blocked until ClosePseudoConsole, then waits for the output capture to
+// finish so the final output is not truncated.
+func (s *windowsPromptSession) drainAndClose(t *testing.T, readDone <-chan struct{}) {
+	t.Helper()
+	s.close()
+	select {
+	case <-readDone:
+	case <-time.After(promptDrainTimeout):
+		t.Fatal("terminal output did not close after bootstrap exited")
+	}
 }
 
 func (s *windowsPromptSession) close() {

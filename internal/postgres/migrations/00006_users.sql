@@ -18,6 +18,8 @@ CREATE TABLE users (
     name text NOT NULL CHECK (
         char_length(name) BETWEEN 1 AND 64
         AND name !~ '[[:cntrl:]]'
+        -- btrim strips ASCII space only; Go validation rejects every
+        -- Unicode-space-only name before it reaches this CHECK.
         AND btrim(name) <> ''
     ),
     password_hash text NOT NULL CHECK (password_hash LIKE '$argon2id$v=%'),

@@ -395,6 +395,50 @@ func TestCreateMembershipAssignsSeveralRoles(t *testing.T) {
 	}
 }
 
+func TestCreateMembershipDeduplicatesRoleSlugsIgnoringCase(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	service, _ := newService(pool)
+	org := createTestOrganization(t, ctx, pool, service)
+	userID := insertTestUser(t, ctx, pool)
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	membershipID, err := service.CreateMembership(ctx, tx, tenancy.CreateMembershipInput{
+		OrganizationID: org.ID,
+		UserID:         userID,
+		RoleSlugs:      []string{tenancy.RoleAdmin, strings.ToUpper(tenancy.RoleAdmin), "Admin"},
+	})
+	if err != nil {
+		t.Fatalf("CreateMembership() with case-variant duplicate slugs error = %v, want nil", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	var links int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM organization_membership_roles WHERE membership_id = $1`, membershipID).Scan(&links); err != nil {
+		t.Fatalf("count membership role links: %v", err)
+	}
+	if links != 1 {
+		t.Errorf("membership role links = %d, want 1 (case-variant slugs name the same Role)", links)
+	}
+	var slug string
+	if err := pool.QueryRow(ctx, `
+		SELECT r.slug
+		FROM organization_membership_roles mr
+		JOIN organization_roles r ON r.organization_id = mr.organization_id AND r.id = mr.role_id
+		WHERE mr.membership_id = $1`, membershipID).Scan(&slug); err != nil {
+		t.Fatalf("read linked role: %v", err)
+	}
+	if slug != tenancy.RoleAdmin {
+		t.Errorf("linked role slug = %q, want %q", slug, tenancy.RoleAdmin)
+	}
+}
+
 func TestCreateMembershipRejectsMissingOrUnknownRoles(t *testing.T) {
 	ctx := context.Background()
 	pool := openPool(t)

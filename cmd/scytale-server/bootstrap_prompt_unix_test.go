@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"testing"
+	"time"
 
 	"github.com/creack/pty"
 )
@@ -70,6 +72,21 @@ func (s *unixPromptSession) kill() {
 			_ = s.cmd.Process.Kill()
 		}
 	})
+}
+
+// drainAndClose waits for the output capture goroutine to finish before closing
+// the PTY master. When the child exits every slave descriptor closes, so the
+// master read drains the remaining kernel buffer and returns EIO; closing the
+// master first would race with that read and could truncate the output.
+func (s *unixPromptSession) drainAndClose(t *testing.T, readDone <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-readDone:
+		s.close()
+	case <-time.After(promptDrainTimeout):
+		s.close()
+		t.Fatalf("terminal output did not drain within %s after bootstrap exited", promptDrainTimeout)
+	}
 }
 
 func (s *unixPromptSession) close() {

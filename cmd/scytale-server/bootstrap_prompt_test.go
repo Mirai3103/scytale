@@ -28,10 +28,20 @@ type promptSession interface {
 	// wait blocks until the process exits and returns its exit code. A
 	// non-zero exit code is a result, not an error.
 	wait(ctx context.Context) (int, error)
+	// drainAndClose stops the terminal once the child has exited and waits for
+	// the output capture goroutine to finish. Unix waits for the capture
+	// before closing the PTY master so the final output is drained; Windows
+	// ConPTY closes first because Read stays blocked until the pseudo console
+	// closes.
+	drainAndClose(t *testing.T, readDone <-chan struct{})
 	// close closes the terminal and kills the child if it is still running. It
 	// is idempotent and makes Read return an error.
 	close()
 }
+
+// promptDrainTimeout bounds how long the prompt tests wait for terminal output
+// to finish after the child exits.
+const promptDrainTimeout = 5 * time.Second
 
 // promptOutput collects terminal output while the test polls it for the
 // password prompt.
@@ -119,8 +129,7 @@ func TestBinaryBootstrapReadsPasswordFromPrompt(t *testing.T) {
 	waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	exitCode, waitErr := session.wait(waitCtx)
-	session.close()
-	waitForDrain(t, readDone)
+	session.drainAndClose(t, readDone)
 	terminalOutput := output.String()
 	if waitErr != nil || exitCode != 0 {
 		t.Fatalf("bootstrap under a terminal exit = %d, error = %v; output: %s", exitCode, waitErr, terminalOutput)
@@ -149,8 +158,7 @@ func TestBinaryBootstrapDoesNotPromptOnOldSchema(t *testing.T) {
 	waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	exitCode, waitErr := session.wait(waitCtx)
-	session.close()
-	waitForDrain(t, readDone)
+	session.drainAndClose(t, readDone)
 	terminalOutput := output.String()
 	if waitErr != nil {
 		t.Fatalf("bootstrap under a terminal error = %v; output: %s", waitErr, terminalOutput)
@@ -165,14 +173,5 @@ func TestBinaryBootstrapDoesNotPromptOnOldSchema(t *testing.T) {
 		if !strings.Contains(terminalOutput, want) {
 			t.Errorf("terminal output %q does not tell the operator to %s", terminalOutput, want)
 		}
-	}
-}
-
-func waitForDrain(t *testing.T, readDone <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-readDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("terminal output did not close after bootstrap exited")
 	}
 }

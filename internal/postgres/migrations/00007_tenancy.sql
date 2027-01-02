@@ -19,6 +19,8 @@ CREATE TABLE organizations (
     name text NOT NULL CHECK (
         char_length(name) BETWEEN 1 AND 64
         AND name !~ '[[:cntrl:]]'
+        -- btrim strips ASCII space only; Go validation rejects every
+        -- Unicode-space-only name before it reaches this CHECK.
         AND btrim(name) <> ''
     ),
     created_at timestamptz NOT NULL DEFAULT now()
@@ -38,6 +40,8 @@ CREATE TABLE organization_roles (
     name text NOT NULL CHECK (
         char_length(name) BETWEEN 1 AND 64
         AND name !~ '[[:cntrl:]]'
+        -- btrim strips ASCII space only; Go validation rejects every
+        -- Unicode-space-only name before it reaches this CHECK.
         AND btrim(name) <> ''
     ),
     built_in boolean NOT NULL,

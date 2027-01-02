@@ -175,8 +175,8 @@ type bootstrapArgs struct {
 
 // parseBootstrapArgs parses the bootstrap flags, rejecting unknown flags,
 // unexpected arguments and missing required values. Every error message is
-// static: it names the rule or flag but never echoes a submitted token or
-// value, because the error is logged. Go's flag package echo values in
+// static: it names the rule or one of the known flags, never a submitted token
+// or value, because the error is logged. Go's flag package echoes values in
 // "invalid boolean value" and "bad flag syntax" errors, so the parser is
 // explicit here instead.
 func parseBootstrapArgs(args []string) (bootstrapArgs, error) {
@@ -225,7 +225,12 @@ func parseBootstrapArgs(args []string) (bootstrapArgs, error) {
 			parsed.passwordStdin = true
 			provided[name] = true
 		default:
-			return bootstrapArgs{}, &usageError{problem: "unknown flag: --" + name}
+			// Never interpolate the submitted flag name: a token such as "-p<secret>"
+			// or "--token=<secret>" would otherwise be logged verbatim.
+			if name == "password" {
+				return bootstrapArgs{}, &usageError{problem: "the password is never accepted as a flag: use --password-stdin, --password-file, SCYTALE_BOOTSTRAP_PASSWORD or SCYTALE_BOOTSTRAP_PASSWORD_FILE"}
+			}
+			return bootstrapArgs{}, &usageError{problem: "unknown flag for bootstrap; valid flags are --name, --email, --organization, --password-file and --password-stdin"}
 		}
 	}
 	var missing []string
