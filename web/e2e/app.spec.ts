@@ -195,10 +195,18 @@ test("wrong credentials stay on the login form and server field errors land on t
 
   await email.fill("nobody@example.com");
   await page.getByLabel("Password").fill(user.password);
+  const unknownLogin = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/v1/auth/login") && response.request().method() === "POST",
+  );
   await page.getByRole("button", { name: "Sign in" }).click();
+  await unknownLogin;
   await expect(page.getByRole("alert", { name: "Sign in failed" }).last()).toContainText(
     "Invalid email or password.",
   );
+  // Wait for the form to leave its submitting state before measuring contrast;
+  // the previous error toast already has the same text.
+  await expect(page.getByRole("button", { name: "Sign in" })).toBeEnabled();
   expect(new URL(page.url()).pathname).toBe("/login");
   await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
   await expectAccessible(page);
