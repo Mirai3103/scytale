@@ -239,6 +239,9 @@ importers:
       '@tailwindcss/vite':
         specifier: 4.3.5
         version: 4.3.5(vite@8.4.6(@types/node@26.6.12)(jiti@2.7.0))
+      '@tanstack/intent':
+        specifier: 0.5.6
+        version: 0.5.6
       '@testing-library/dom':
         specifier: 10.4.2
         version: 10.4.2
@@ -1031,6 +1034,11 @@ packages:
   '@tanstack/history@1.162.6':
     resolution: {integrity: sha512-2OhfbIrTd4op25wMunjAIqdBpTzcI5aBMy95x+5XdRJdtqKcP2/M/A0ODKmcfCz7GriNsOX24UYt2zK3qJY+0A==}
     engines: {node: '>=20.19'}
+
+  '@tanstack/intent@0.5.6':
+    resolution: {integrity: sha512-9Ta/GMGPcqBIqlbrqeYyqBVKEP7XyAXy6nn90bPiE2oHB6KPgjEweUbHNXLQ6Pim01VtMMNf0dmUFMGKKHXmlw==}
+    engines: {node: '>=20.12.0'}
+    hasBin: true
 
   '@tanstack/query-core@5.109.0':
     resolution: {integrity: sha512-D4HU6uqb2+PQfew0sr2nPJNrN3r10DNohrrlRoqaPXu8UznIt0VlIpfVRAlihfnmt3J0clIc/inD5qja5c2Weg==}
@@ -3406,6 +3414,8 @@ snapshots:
       vite: 8.4.6(@types/node@26.6.12)(jiti@2.7.0)
 
   '@tanstack/history@1.162.6': {}
+
+  '@tanstack/intent@0.5.6': {}
 
   '@tanstack/query-core@5.109.0': {}
 

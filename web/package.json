@@ -7,6 +7,12 @@
   "engines": {
     "node": ">=26.0.0"
   },
+  "intent": {
+    "skills": [
+      "@tanstack/react-router",
+      "@tanstack/router-core"
+    ]
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -35,6 +41,7 @@
     "@biomejs/biome": "2.6.12",
     "@hey-api/openapi-ts": "0.99.0",
     "@playwright/test": "1.66.1",
+    "@tanstack/intent": "0.5.6",
     "@tailwindcss/vite": "4.3.5",
     "@testing-library/dom": "10.4.2",
     "@testing-library/jest-dom": "8.0.0",
