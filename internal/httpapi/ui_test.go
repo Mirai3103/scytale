@@ -114,7 +114,7 @@ func TestAPIResponsesAlsoCarrySecurityHeaders(t *testing.T) {
 }
 
 func TestWithoutUIUnknownPathIsProblemJSON(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
 	rec := httptest.NewRecorder()
 	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusNotFound {

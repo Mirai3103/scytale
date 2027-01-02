@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { reloadPage } from "./lib/reload";
+import { DEFAULT_ORGANIZATION_ID } from "./test/fixtures";
 
 vi.mock("./lib/reload", () => ({ reloadPage: vi.fn() }));
 

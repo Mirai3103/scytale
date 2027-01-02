@@ -98,7 +98,7 @@ func TestUnknownRoutesAndMethodsReturnRFC9457Problems(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+			api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
 			registerTemplatedProbe(t, api)
 			rec := httptest.NewRecorder()
 			api.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
@@ -418,7 +418,7 @@ func expectedSecurity(mode httpapi.AuthMode) []map[string][]string {
 }
 
 func TestEveryOperationDeclaresAuthenticationMode(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
 	if err := api.ValidateAuthModes(); err != nil {
 		t.Fatalf("ValidateAuthModes() error = %v", err)
 	}
@@ -449,7 +449,7 @@ func TestEveryOperationDeclaresAuthenticationMode(t *testing.T) {
 }
 
 func TestProtectedOperationsDocumentTheirSecurityRequirements(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
 	noContent := func(context.Context, *struct{}) (*probeOutput, error) {
 		return &probeOutput{}, nil
 	}
@@ -481,7 +481,7 @@ func TestProtectedOperationsDocumentTheirSecurityRequirements(t *testing.T) {
 }
 
 func TestRegisterRejectsMissingOrInvalidAuthMode(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
 	handler := func(context.Context, *struct{}) (*probeOutput, error) { return &probeOutput{}, nil }
 	for _, mode := range []httpapi.AuthMode{"", "everyone"} {
 		func() {

@@ -72,7 +72,7 @@ func discardLogger() *slog.Logger {
 func TestHealthEndpointsRevealNoDetailAndFollowReadiness(t *testing.T) {
 	checkErr := errors.New("database unavailable: secret detail")
 	health := httpapi.NewHealth(func(context.Context) error { return checkErr })
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
 
 	assertResponse(t, api, "/livez", http.StatusOK)
 	assertResponse(t, api, "/readyz", http.StatusServiceUnavailable)
@@ -95,7 +95,7 @@ func TestReadyzStopsCallingCheckAfterShutdownBegins(t *testing.T) {
 		return nil
 	})
 	health.MarkReady()
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
 
 	assertResponse(t, api, "/readyz", http.StatusOK)
 	health.BeginShutdown()
@@ -112,7 +112,7 @@ func TestReadyzPassesBoundedContextToCheck(t *testing.T) {
 		return nil
 	})
 	health.MarkReady()
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Health: health, Instance: staticInstanceState{}})
 	assertResponse(t, api, "/readyz", http.StatusOK)
 	if !hasDeadline {
 		t.Error("readiness check context had no deadline")
@@ -159,7 +159,7 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 	var buf bytes.Buffer
 	logger := logging.New(&buf, slog.LevelInfo)
 	health := httpapi.NewHealth(func(context.Context) error { return nil })
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: logger, Health: health, Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: logger, Health: health, Instance: staticInstanceState{}})
 
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
@@ -210,7 +210,7 @@ func TestRequestLogsAreJSONWithRequestIDAndNoSecrets(t *testing.T) {
 }
 
 func TestRequestIDIsUniquePerRequest(t *testing.T) {
-	api := httpapi.New(httpapi.Options{Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{}, Sessions: staticSessions{}, Logger: discardLogger(), Instance: staticInstanceState{}})
 	seen := make(map[string]struct{})
 	for range 3 {
 		rec := httptest.NewRecorder()

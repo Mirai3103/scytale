@@ -163,7 +163,7 @@ describe("LoginPage", () => {
     await user.click(screen.getByRole("button", { name: "Sign in" }));
 
     await waitFor(() => {
-      expect(router.state.location.pathname).toBe("/");
+      expect(router.state.location.pathname).toBe(`/orgs/${DEFAULT_ORGANIZATION_ID}/projects`);
     });
     expect(await screen.findByRole("heading", { name: "Projects", level: 1 })).toBeInTheDocument();
   });
@@ -221,7 +221,7 @@ describe("LoginPage", () => {
 
     await user.click(signIn);
     await waitFor(() => {
-      expect(router.state.location.pathname).toBe("/");
+      expect(router.state.location.pathname).toBe(`/orgs/${DEFAULT_ORGANIZATION_ID}/projects`);
     });
     expect(screen.queryByRole("alert", { name: "Sign in failed" })).not.toBeInTheDocument();
   });
