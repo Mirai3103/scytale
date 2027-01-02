@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/testdb"
+	"github.com/Mirai3103/scytale/web"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -596,6 +599,29 @@ func TestBinaryStartsServesHealthAndValidatesConfiguration(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || len(body) != 0 {
 			t.Fatalf("GET /readyz = %d %q, want 200 empty", resp.StatusCode, body)
 		}
+		resp, err = http.Get(baseURL + "/")
+		if err != nil {
+			t.Fatalf("GET /: %v", err)
+		}
+		body, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET / = %d %q, want 200", resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("Content-Type"); got != "text/html; charset=utf-8" {
+			t.Errorf("GET / Content-Type = %q, want text/html", got)
+		}
+		for header, want := range map[string]string{
+			"X-Content-Type-Options": "nosniff",
+			"Referrer-Policy":        "no-referrer",
+		} {
+			if got := resp.Header.Get(header); got != want {
+				t.Errorf("GET / %s = %q, want %q", header, got, want)
+			}
+		}
+		if resp.Header.Get("Content-Security-Policy") == "" {
+			t.Error("GET / is missing Content-Security-Policy")
+		}
 	})
 
 	t.Run("reports every configuration problem without values", func(t *testing.T) {
@@ -689,6 +715,33 @@ func TestBinaryInstanceStatusFollowsStoredStateAndConfiguration(t *testing.T) {
 	defer loopback.stop()
 	if got := readStatus("http://" + loopback.address); got != (statusBody{Initialized: true, BootstrapTokenRequired: false}) {
 		t.Fatalf("loopback status = %+v, want initialized without bootstrap token", got)
+	}
+}
+
+func TestEmbeddedUIServesBuiltFrontendOrShortNotIncludedPage(t *testing.T) {
+	_, statErr := fs.Stat(web.Assets, "dist/index.html")
+	built := statErr == nil
+
+	for _, target := range []string{"/", "/orgs/123/projects"} {
+		rec := httptest.NewRecorder()
+		embeddedUI().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", target, rec.Code)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
+			t.Errorf("GET %s Content-Type = %q, want text/html", target, got)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Errorf("GET %s Cache-Control = %q, want no-cache", target, got)
+		}
+		body := rec.Body.String()
+		if built {
+			if !strings.Contains(body, `id="root"`) {
+				t.Errorf("GET %s did not serve the built frontend: %q", target, body)
+			}
+		} else if !strings.Contains(body, "not included") {
+			t.Errorf("GET %s without a frontend build did not say the UI is not included: %q", target, body)
+		}
 	}
 }
 

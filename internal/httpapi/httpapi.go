@@ -25,6 +25,11 @@ const (
 	readyCheckBudget = 2 * time.Second
 	apiTitle         = "Scytale API"
 	apiVersion       = "v1"
+
+	// contentSecurityPolicy allows only same-origin scripts and connections, no
+	// inline scripts and no third-party origins. Inline styles stay allowed
+	// because UI libraries inject them (ADR-0007).
+	contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 )
 
 // Health tracks startup, shutdown and the live dependency check behind
@@ -89,6 +94,10 @@ type Options struct {
 	// BootstrapTokenRequired reports whether browser setup requires a
 	// bootstrap token under the current configuration.
 	BootstrapTokenRequired bool
+
+	// UI serves the web single-page application for non-API paths. Nil leaves
+	// non-API paths to the RFC 9457 fallback.
+	UI http.Handler
 }
 
 // API is the complete HTTP surface: health endpoints, versioned operations and
@@ -98,6 +107,7 @@ type API struct {
 	handler    http.Handler
 	logger     *slog.Logger
 	operations []OperationInfo
+	ui         http.Handler
 }
 
 // New builds the API and registers every operation.
@@ -112,6 +122,7 @@ func New(opts Options) *API {
 	api := &API{
 		huma:   humago.New(mux, apiConfig()),
 		logger: opts.Logger,
+		ui:     opts.UI,
 	}
 	mux.HandleFunc("/", api.fallback)
 	registerHealth(api, opts.Health)
@@ -154,7 +165,12 @@ func (a *API) withRequestObservability(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), requestIDKey{}, id)
 		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		recorder.Header().Set(requestIDHeader, id)
-		recorder.Header().Set("Cache-Control", "no-store")
+		recorder.Header().Set("X-Content-Type-Options", "nosniff")
+		recorder.Header().Set("Referrer-Policy", "no-referrer")
+		recorder.Header().Set("Content-Security-Policy", contentSecurityPolicy)
+		if isNoStorePath(r.URL.Path) {
+			recorder.Header().Set("Cache-Control", "no-store")
+		}
 		route := a.routeLabel(r.Method, r.URL.Path)
 
 		logRequest := func() {
@@ -210,6 +226,18 @@ func (a *API) withRequestObservability(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(recorder, r.WithContext(ctx))
 	})
+}
+
+// isNoStorePath reports whether a path belongs to the API or the health
+// endpoints. API responses must never be cached; the UI sets its own cache
+// headers for index.html and hashed assets.
+func isNoStorePath(requestPath string) bool {
+	return isAPIPath(requestPath) || requestPath == "/livez" || requestPath == "/readyz"
+}
+
+// isAPIPath reports whether requestPath belongs to the API namespace.
+func isAPIPath(requestPath string) bool {
+	return requestPath == "/api" || strings.HasPrefix(requestPath, "/api/")
 }
 
 // isCanonicalPath matches net/http ServeMux path cleaning: a path is canonical

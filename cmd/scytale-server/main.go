@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,6 +21,8 @@ import (
 	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
+	"github.com/Mirai3103/scytale/internal/webui"
+	"github.com/Mirai3103/scytale/web"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -99,6 +102,7 @@ func serve(
 		Health:                 health,
 		Instance:               identity.New(pool),
 		BootstrapTokenRequired: cfg.BootstrapTokenRequired(),
+		UI:                     embeddedUI(),
 	})
 	srv := &http.Server{
 		Handler:           api,
@@ -174,6 +178,17 @@ func serve(
 		return fmt.Errorf("serve HTTP: %w", err)
 	}
 	return nil
+}
+
+// embeddedUI serves the frontend build embedded in the binary. Without a
+// frontend build the embedded filesystem has no index.html and the UI handler
+// serves the "not included" page.
+func embeddedUI() http.Handler {
+	assets, err := fs.Sub(web.Assets, "dist")
+	if err != nil {
+		return webui.New(nil)
+	}
+	return webui.New(assets)
 }
 
 func logServeError(logger *slog.Logger, err error) {

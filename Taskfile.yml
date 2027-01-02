@@ -26,19 +26,20 @@ tasks:
       - go install github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@{{.OAPI_CODEGEN_VERSION}}
 
   generate:
-    desc: Regenerate openapi.yaml, the Go API client and the sqlc output
+    desc: Regenerate openapi.yaml, the Go API client, the sqlc output and the TypeScript API client
     cmds:
       - go run ./internal/httpapi/cmd/openapi -out openapi.yaml
       - oapi-codegen -config oapi-codegen.yaml openapi.yaml
       - sqlc generate
+      - pnpm --dir web run generate:api
 
   generated-check:
     desc: Fail when committed generated output is stale
     cmds:
       - task: generate
       - |
-        changed="$(git diff --name-only -- openapi.yaml internal/apiclient 'internal/*/internal/db/*')
-        $(git ls-files --others --exclude-standard -- openapi.yaml internal/apiclient 'internal/*/internal/db/*')"
+        changed="$(git diff --name-only -- openapi.yaml internal/apiclient 'internal/*/internal/db/*' web/src/api/generated)
+        $(git ls-files --others --exclude-standard -- openapi.yaml internal/apiclient 'internal/*/internal/db/*' web/src/api/generated)"
         if [ -n "$(printf '%s' "$changed" | tr -d '[:space:]')" ]; then
           echo "generated output is stale; run 'task generate' and stage the result:"
           echo "$changed"
@@ -106,6 +107,57 @@ tasks:
     desc: Scan the working tree for secrets
     cmds:
       - go run github.com/zricethezav/gitleaks/v8@{{.GITLEAKS_VERSION}} detect --no-git --source . --config .gitleaks.toml --redact --exit-code 1
+
+  web-install:
+    desc: Install web dependencies from the committed lockfile
+    cmds:
+      - pnpm --dir web install --frozen-lockfile
+
+  web-lint:
+    desc: Run Biome and the custom web lint rules, including the rule samples
+    cmds:
+      - pnpm --dir web run lint
+
+  web-typecheck:
+    desc: Type check the web app
+    cmds:
+      - pnpm --dir web run typecheck
+
+  web-test:
+    desc: Run the web unit and component tests with Vitest
+    cmds:
+      - pnpm --dir web run test
+
+  web-build:
+    desc: Build the web app into web/dist
+    cmds:
+      - pnpm --dir web run build
+
+  web-audit:
+    desc: Audit web dependencies for known vulnerabilities
+    cmds:
+      - pnpm --dir web audit --prod --audit-level=high
+
+  web-check:
+    desc: Run every web check (Biome, type check, Vitest, build, audit)
+    cmds:
+      - task: web-lint
+      - task: web-typecheck
+      - task: web-test
+      - task: web-build
+      - task: web-audit
+
+  web-e2e-install:
+    desc: Install the Playwright Chromium browser used by the e2e tests (pass -- --with-deps on Linux CI)
+    cmds:
+      - pnpm --dir web exec playwright install {{.CLI_ARGS}} chromium
+
+  e2e:
+    desc: Run the Playwright journeys in Chromium against the built server binary
+    cmds:
+      - task: web-build
+      - task: build
+      - pnpm --dir web run e2e
 
   db-up:
     desc: Start the local test PostgreSQL container
