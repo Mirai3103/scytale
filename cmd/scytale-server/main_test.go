@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/authz"
 	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/identity"

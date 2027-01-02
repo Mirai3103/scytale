@@ -37,7 +37,7 @@ export function OrganizationSwitcher({
         className="min-h-11 w-full justify-between gap-2 px-2 md:min-h-9"
       >
         <span className="truncate">Loading Organizations</span>
-        <span className="sr-only">Organization switcher</span>
+        <span className="sr-only"> Organization switcher</span>
       </Button>
     );
   }
@@ -75,7 +75,7 @@ export function OrganizationSwitcher({
       >
         <span className="truncate">{current?.name ?? "Choose Organization"}</span>
         <ChevronsUpDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-        <span className="sr-only">Organization switcher</span>
+        <span className="sr-only"> Organization switcher</span>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-64">
         <DropdownMenuRadioGroup

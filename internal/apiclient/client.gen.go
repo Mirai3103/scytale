@@ -193,14 +193,14 @@ type ClientInterface interface {
 	// Corresponds with GET /api/v1/instance/status (the `GetInstanceStatus` operationId).
 	GetInstanceStatus(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	// ListOrganizations List the Organizations where the caller holds a Membership
+	// ListOrganizations List the Organizations where the Principal holds an Organization Membership
 	//
-	// Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.
+	// Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
 	//
 	// Corresponds with GET /api/v1/organizations (the `ListOrganizations` operationId).
 	ListOrganizations(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	// GetOrganization Read one Organization where the caller holds a Membership
+	// GetOrganization Read one Organization where the Principal holds an Organization Membership
 	//
 	// Corresponds with GET /api/v1/organizations/{organization_id} (the `GetOrganization` operationId).
 	GetOrganization(ctx context.Context, organizationId string, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -285,9 +285,9 @@ func (c *Client) GetInstanceStatus(ctx context.Context, reqEditors ...RequestEdi
 	return c.Client.Do(req)
 }
 
-// ListOrganizations List the Organizations where the caller holds a Membership
+// ListOrganizations List the Organizations where the Principal holds an Organization Membership
 //
-// Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.
+// Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
 //
 // Corresponds with GET /api/v1/organizations (the `ListOrganizations` operationId).
 func (c *Client) ListOrganizations(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -302,7 +302,7 @@ func (c *Client) ListOrganizations(ctx context.Context, reqEditors ...RequestEdi
 	return c.Client.Do(req)
 }
 
-// GetOrganization Read one Organization where the caller holds a Membership
+// GetOrganization Read one Organization where the Principal holds an Organization Membership
 //
 // Corresponds with GET /api/v1/organizations/{organization_id} (the `GetOrganization` operationId).
 func (c *Client) GetOrganization(ctx context.Context, organizationId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -670,16 +670,16 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with GET /api/v1/instance/status (the `GetInstanceStatus` operationId).
 	GetInstanceStatusWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetInstanceStatusResponse, error)
 
-	// ListOrganizationsWithResponse List the Organizations where the caller holds a Membership
+	// ListOrganizationsWithResponse List the Organizations where the Principal holds an Organization Membership
 	//
-	// Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.
+	// Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
 	// Corresponds with GET /api/v1/organizations (the `ListOrganizations` operationId).
 	ListOrganizationsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListOrganizationsResponse, error)
 
-	// GetOrganizationWithResponse Read one Organization where the caller holds a Membership
+	// GetOrganizationWithResponse Read one Organization where the Principal holds an Organization Membership
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
@@ -1137,9 +1137,9 @@ func (c *ClientWithResponses) GetInstanceStatusWithResponse(ctx context.Context,
 	return ParseGetInstanceStatusResponse(rsp)
 }
 
-// ListOrganizationsWithResponse List the Organizations where the caller holds a Membership
+// ListOrganizationsWithResponse List the Organizations where the Principal holds an Organization Membership
 //
-// Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.
+// Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
 //
 // Returns a wrapper object for the known response body format(s).
 //
@@ -1152,7 +1152,7 @@ func (c *ClientWithResponses) ListOrganizationsWithResponse(ctx context.Context,
 	return ParseListOrganizationsResponse(rsp)
 }
 
-// GetOrganizationWithResponse Read one Organization where the caller holds a Membership
+// GetOrganizationWithResponse Read one Organization where the Principal holds an Organization Membership
 //
 // Returns a wrapper object for the known response body format(s).
 //

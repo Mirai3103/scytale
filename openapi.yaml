@@ -204,7 +204,7 @@ paths:
       x-scytale-auth: public
   /api/v1/organizations:
     get:
-      description: Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.
+      description: Returns only Organizations where the Principal holds an Organization Membership, ordered by slug. The list is complete and not paginated.
       operationId: listOrganizations
       responses:
         "200":
@@ -224,7 +224,7 @@ paths:
       security:
         - sessionCookie: []
         - bearerToken: []
-      summary: List the Organizations where the caller holds a Membership
+      summary: List the Organizations where the Principal holds an Organization Membership
       tags:
         - organizations
       x-scytale-auth: principal
@@ -255,7 +255,7 @@ paths:
       security:
         - sessionCookie: []
         - bearerToken: []
-      summary: Read one Organization where the caller holds a Membership
+      summary: Read one Organization where the Principal holds an Organization Membership
       tags:
         - organizations
       x-scytale-auth: principal

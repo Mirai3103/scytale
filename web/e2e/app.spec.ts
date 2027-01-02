@@ -257,6 +257,32 @@ test("signing out in one tab signs out another tab", async ({
   await other.close();
 });
 
+test("a foreign Organization's real UUID shows the shared not-found message and hides working navigation", async ({
+  page,
+  scytaleServer,
+  user,
+}) => {
+  const foreign = await scytaleServer.createOrganization({
+    name: "Foreign Corp",
+    slug: "foreign-corp",
+  });
+  await signIn(page, scytaleServer.baseURL, user);
+  const response = await page.goto(`${scytaleServer.baseURL}/orgs/${foreign.id}/projects`);
+  expect(response?.status()).toBe(200);
+  await expect(
+    page.getByRole("heading", { name: "Not found, or you don't have access" }),
+  ).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe(`/orgs/${foreign.id}/projects`);
+  await expect(page.getByRole("navigation", { name: "Primary" })).toHaveCount(0);
+  const switcher = page.getByRole("button", { name: /Organization switcher/i });
+  await expect(switcher).toContainText("Choose Organization");
+  await expect(switcher).not.toContainText("Foreign Corp");
+  expect(
+    await page.evaluate(() => window.localStorage.getItem("scytale.lastOrganizationId")),
+  ).not.toBe(foreign.id);
+  await expectAccessible(page);
+});
+
 test("unknown URLs show the shared not-found message when signed in", async ({
   page,
   scytaleServer,
@@ -526,6 +552,21 @@ test("works on a phone viewport with a keyboard and touch navigation drawer", as
   await expect(dialog.getByRole("button", { name: /Organization switcher/i })).toContainText(
     "Acme Corp",
   );
+  const brand = dialog.getByRole("link", { name: "Scytale" });
+  const closeButton = dialog.getByRole("button", { name: "Close navigation" });
+  await expect(closeButton).toBeVisible();
+  await expect
+    .poll(async () => (await brand.boundingBox())?.height ?? 0)
+    .toBeGreaterThanOrEqual(44);
+  const brandBox = await brand.boundingBox();
+  const closeBox = await closeButton.boundingBox();
+  expect(closeBox?.x ?? 0).toBeGreaterThanOrEqual((brandBox?.x ?? 0) + (brandBox?.width ?? 0));
+  const switcherBox = await dialog
+    .getByRole("button", { name: /Organization switcher/i })
+    .boundingBox();
+  expect((closeBox?.y ?? 0) + (closeBox?.height ?? 0)).toBeLessThanOrEqual(
+    (switcherBox?.y ?? 0) + 1,
+  );
   await expectAccessible(page);
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
@@ -567,7 +608,19 @@ test("works on a phone viewport with a keyboard and touch navigation drawer", as
   await expect(userMenuButton).toBeVisible();
   await userMenuButton.click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
-  await expect(page.getByRole("group", { name: "Theme" })).toBeVisible();
+  const themeGroup = page.getByRole("group", { name: "Theme" });
+  await expect(themeGroup).toBeVisible();
+  for (const button of await themeGroup.getByRole("button").all()) {
+    await expect
+      .poll(async () => (await button.boundingBox())?.height ?? 0)
+      .toBeGreaterThanOrEqual(44);
+  }
+  await expect
+    .poll(
+      async () => (await page.getByRole("button", { name: "Sign out" }).boundingBox())?.height ?? 0,
+    )
+    .toBeGreaterThanOrEqual(44);
+  await expectAccessible(page);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
   await page.keyboard.press("Escape");

@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { NotFoundPage } from "@/components/not-found-page";
 import { PageError } from "@/components/page-error";
 import { PageLoading } from "@/components/page-loading";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";

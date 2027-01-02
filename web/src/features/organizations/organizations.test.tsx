@@ -6,7 +6,7 @@ import { getLastOrganizationId } from "@/lib/storage";
 import { seedStoredValue } from "@/test/browser-storage";
 import { DEFAULT_ORGANIZATION_ID, organization, problem } from "@/test/fixtures";
 import { renderAppAt } from "@/test/render-app";
-import { server } from "@/test/server";
+import { organizationHandlers, server } from "@/test/server";
 
 const zeta = organization({
   id: "0192f3a4-5b6c-7d8e-9f00-000000000099",
@@ -15,6 +15,7 @@ const zeta = organization({
 });
 
 function overrideOrganizations(organizations = [organization(), zeta]) {
+  server.use(...organizationHandlers(organizations));
 }
 
 describe("Organization landing page", () => {
@@ -31,6 +32,7 @@ describe("Organization landing page", () => {
     });
   });
 
+  it("opens the last-used Organization when the Principal still holds an Organization Membership in it", async () => {
     overrideOrganizations();
     seedStoredValue("scytale.lastOrganizationId", zeta.id);
     const { router } = renderAppAt("/");
@@ -57,6 +59,7 @@ describe("Organization landing page", () => {
     });
   });
 
+  it("shows the no access yet page when the Principal holds no Organization Membership", async () => {
     overrideOrganizations([]);
     const { router } = renderAppAt("/");
     expect(
@@ -69,6 +72,7 @@ describe("Organization landing page", () => {
     expect(screen.getByRole("button", { name: /User menu/i })).toBeInTheDocument();
   });
 
+  it("shows the shared not-found page for an Organization the Principal holds no Organization Membership in", async () => {
     const { router } = renderAppAt("/orgs/0192f3a4-5b6c-7d8e-9f00-00000000beef/projects");
     expect(
       await screen.findByRole("heading", { name: "Not found, or you don't have access" }),
@@ -84,6 +88,16 @@ describe("Organization landing page", () => {
     expect(
       await screen.findByRole("heading", { name: "Not found, or you don't have access" }),
     ).toBeInTheDocument();
+  });
+
+  it("rejects a non-canonical uppercase Organization ID instead of desynchronizing the shell", async () => {
+    overrideOrganizations();
+    renderAppAt(`/orgs/${zeta.id.toUpperCase()}/projects`);
+    expect(
+      await screen.findByRole("heading", { name: "Not found, or you don't have access" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Projects" })).not.toBeInTheDocument();
+    expect(getLastOrganizationId()).toBe("");
   });
 
   it("shows a retryable error panel with the request ID when Organizations cannot load", async () => {
