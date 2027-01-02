@@ -8,7 +8,7 @@ import {
   type RouterHistory,
   useRouterState,
 } from "@tanstack/react-router";
-import { lazy, Suspense } from "react";
+import { lazy, type ReactNode, Suspense } from "react";
 import { NotFoundPage } from "@/components/not-found-page";
 import { PageError } from "@/components/page-error";
 import { PageLoading } from "@/components/page-loading";

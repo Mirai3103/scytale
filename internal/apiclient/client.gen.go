@@ -77,6 +77,24 @@ type Problem struct {
 	Type string `json:"type"`
 }
 
+// SetupBody defines model for SetupBody.
+type SetupBody struct {
+	// BootstrapToken Bootstrap token. Required when the Instance's public URL is not a loopback address.
+	BootstrapToken *string `json:"bootstrap_token,omitempty"`
+
+	// Email Email address of the first Instance Admin User; matched regardless of case and surrounding spaces.
+	Email string `json:"email"`
+
+	// Name Display name of the first Instance Admin User.
+	Name string `json:"name"`
+
+	// OrganizationName Name of the first Organization.
+	OrganizationName string `json:"organization_name"`
+
+	// Password Password of the first Instance Admin User, never trimmed.
+	Password string `json:"password"`
+}
+
 // UserBody defines model for UserBody.
 type UserBody struct {
 	// Email Normalized email address.
@@ -94,6 +112,9 @@ type UserBody struct {
 
 // LoginJSONRequestBody defines body for Login for application/json ContentType.
 type LoginJSONRequestBody = LoginBody
+
+// SetupInstanceJSONRequestBody defines body for SetupInstance for application/json ContentType.
+type SetupInstanceJSONRequestBody = SetupBody
 
 // RequestEditorFn is the function signature for the RequestEditor callback function
 type RequestEditorFn func(ctx context.Context, req *http.Request) error
@@ -188,6 +209,24 @@ type ClientInterface interface {
 	// Corresponds with POST /api/v1/auth/logout (the `Logout` operationId).
 	Logout(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// SetupInstanceWithBody Claim the Instance and start a web User Session
+	//
+	// Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /api/v1/instance/setup (the `SetupInstance` operationId).
+	SetupInstanceWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// SetupInstance Claim the Instance and start a web User Session
+	//
+	// Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /api/v1/instance/setup (the `SetupInstance` operationId).
+	SetupInstance(ctx context.Context, body SetupInstanceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetInstanceStatus Read whether the Instance is initialized and whether browser setup requires a bootstrap token
 	//
 	// Corresponds with GET /api/v1/instance/status (the `GetInstanceStatus` operationId).
@@ -260,6 +299,44 @@ func (c *Client) Login(ctx context.Context, body LoginJSONRequestBody, reqEditor
 // Corresponds with POST /api/v1/auth/logout (the `Logout` operationId).
 func (c *Client) Logout(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewLogoutRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// SetupInstanceWithBody Claim the Instance and start a web User Session
+//
+// Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /api/v1/instance/setup (the `SetupInstance` operationId).
+func (c *Client) SetupInstanceWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSetupInstanceRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// SetupInstance Claim the Instance and start a web User Session
+//
+// Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /api/v1/instance/setup (the `SetupInstance` operationId).
+func (c *Client) SetupInstance(ctx context.Context, body SetupInstanceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSetupInstanceRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -425,6 +502,46 @@ func NewLogoutRequest(server string) (*http.Request, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	return req, nil
+}
+
+// NewSetupInstanceRequest calls the generic SetupInstance builder with application/json body
+func NewSetupInstanceRequest(server string, body SetupInstanceJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewSetupInstanceRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewSetupInstanceRequestWithBody constructs an http.Request for the SetupInstance method, with any body, and a specified content type
+func NewSetupInstanceRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/v1/instance/setup"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
 
 	return req, nil
 }
@@ -663,6 +780,24 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with POST /api/v1/auth/logout (the `Logout` operationId).
 	LogoutWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*LogoutResponse, error)
 
+	// SetupInstanceWithBodyWithResponse Claim the Instance and start a web User Session
+	//
+	// Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/v1/instance/setup (the `SetupInstance` operationId).
+	SetupInstanceWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SetupInstanceResponse, error)
+
+	// SetupInstanceWithResponse Claim the Instance and start a web User Session
+	//
+	// Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/v1/instance/setup (the `SetupInstance` operationId).
+	SetupInstanceWithResponse(ctx context.Context, body SetupInstanceJSONRequestBody, reqEditors ...RequestEditorFn) (*SetupInstanceResponse, error)
+
 	// GetInstanceStatusWithResponse Read whether the Instance is initialized and whether browser setup requires a bootstrap token
 	//
 	// Returns a wrapper object for the known response body format(s).
@@ -805,6 +940,61 @@ func (r LogoutResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r LogoutResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// SetupInstanceResponse200Headers the declared response headers of an HTTP 200 response for SetupInstance
+type SetupInstanceResponse200Headers struct {
+	SetCookie *string
+}
+
+type SetupInstanceResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *UserBody
+	// ApplicationproblemJSONDefault the response for an HTTP default `application/problem+json` response
+	ApplicationproblemJSONDefault *Problem
+	// Headers200 the parsed response headers for an HTTP 200 response
+	Headers200 *SetupInstanceResponse200Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r SetupInstanceResponse) GetJSON200() *UserBody {
+	return r.JSON200
+}
+
+// GetApplicationproblemJSONDefault returns the response for an HTTP default `application/problem+json` response
+func (r SetupInstanceResponse) GetApplicationproblemJSONDefault() *Problem {
+	return r.ApplicationproblemJSONDefault
+}
+
+// GetBody returns the raw response body bytes
+func (r SetupInstanceResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r SetupInstanceResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r SetupInstanceResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r SetupInstanceResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -1124,6 +1314,36 @@ func (c *ClientWithResponses) LogoutWithResponse(ctx context.Context, reqEditors
 	return ParseLogoutResponse(rsp)
 }
 
+// SetupInstanceWithBodyWithResponse Claim the Instance and start a web User Session
+//
+// Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/v1/instance/setup (the `SetupInstance` operationId).
+func (c *ClientWithResponses) SetupInstanceWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SetupInstanceResponse, error) {
+	rsp, err := c.SetupInstanceWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSetupInstanceResponse(rsp)
+}
+
+// SetupInstanceWithResponse Claim the Instance and start a web User Session
+//
+// Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/v1/instance/setup (the `SetupInstance` operationId).
+func (c *ClientWithResponses) SetupInstanceWithResponse(ctx context.Context, body SetupInstanceJSONRequestBody, reqEditors ...RequestEditorFn) (*SetupInstanceResponse, error) {
+	rsp, err := c.SetupInstance(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSetupInstanceResponse(rsp)
+}
+
 // GetInstanceStatusWithResponse Read whether the Instance is initialized and whether browser setup requires a bootstrap token
 //
 // Returns a wrapper object for the known response body format(s).
@@ -1287,6 +1507,52 @@ func ParseLogoutResponse(rsp *http.Response) (*LogoutResponse, error) {
 			headers.SetCookie = &value
 		}
 		response.Headers204 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseSetupInstanceResponse parses an HTTP response from a SetupInstanceWithResponse call
+func ParseSetupInstanceResponse(rsp *http.Response) (*SetupInstanceResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &SetupInstanceResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest UserBody
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && true:
+		var dest Problem
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSONDefault = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 200:
+		var headers SetupInstanceResponse200Headers
+		if values := rsp.Header.Values("Set-Cookie"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Set-Cookie", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.SetCookie = &value
+		}
+		response.Headers200 = &headers
 	}
 
 	return response, nil
