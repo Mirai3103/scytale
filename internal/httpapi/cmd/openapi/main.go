@@ -39,7 +39,7 @@ func main() {
 	outputPath := flag.String("out", "", "write the document to this file instead of standard output")
 	flag.Parse()
 
-	api := httpapi.New(httpapi.Options{Instance: uninitializedInstance{}, Sessions: noSessions{}, CookieSecure: true})
+	api := httpapi.New(httpapi.Options{Instance: uninitializedInstance{}, Sessions: noSessions{}})
 	if err := api.ValidateAuthModes(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

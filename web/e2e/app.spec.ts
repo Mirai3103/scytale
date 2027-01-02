@@ -7,7 +7,7 @@ const deepLink = "/orgs/0192f3a4-5b6c-7d8e-9f00-112233445566/projects";
 test("serves the SPA from the server origin and shows the Instance status after signing in", async ({
   page,
   scytaleServer,
-  account,
+  user,
 }) => {
   const thirdParty: string[] = [];
   const statusRequests: string[] = [];
@@ -31,7 +31,7 @@ test("serves the SPA from the server origin and shows the Instance status after 
   expect(csp).toContain("script-src 'self'");
   expect(csp).not.toContain("unsafe-eval");
 
-  await signIn(page, scytaleServer.baseURL, account);
+  await signIn(page, scytaleServer.baseURL, user);
   await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toBeVisible();
   await expect(page.getByText("This Instance is set up and ready to use.")).toBeVisible();
   await expect(page.getByText("Initialized").locator("..")).toContainText("Yes");
@@ -115,7 +115,7 @@ test("switches between system, light and dark themes and remembers the choice", 
 test("signs in from a deep link, returns to it, and signs out", async ({
   page,
   scytaleServer,
-  account,
+  user,
 }) => {
   await page.goto(`${scytaleServer.baseURL}${deepLink}`);
   await expect(page.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
@@ -125,7 +125,7 @@ test("signs in from a deep link, returns to it, and signs out", async ({
 
   // Email is matched regardless of case and surrounding spaces.
   await page.getByLabel("Email").fill("  ADA@example.com  ");
-  await page.getByLabel("Password").fill(account.password);
+  await page.getByLabel("Password").fill(user.password);
   await page.getByRole("button", { name: "Sign in" }).click();
 
   await expect(page).toHaveURL(`${scytaleServer.baseURL}${deepLink}`);
@@ -140,6 +140,19 @@ test("signs in from a deep link, returns to it, and signs out", async ({
   expect(sessionCookie?.secure).toBe(true);
   // The token is unreachable from page scripts and never stored by the app.
   expect(await page.evaluate(() => document.cookie)).not.toContain("scytale_session");
+  const stored = await page.evaluate(() => ({
+    local: Object.keys(window.localStorage),
+    session: Object.keys(window.sessionStorage),
+  }));
+  expect(stored.session).toEqual([]);
+  expect(
+    stored.local.every(
+      (key) =>
+        key === "scytale.theme" ||
+        key === "scytale.sidebar" ||
+        key === "scytale.lastOrganizationId",
+    ),
+  ).toBe(true);
   await expectAccessible(page);
 
   await page.getByRole("button", { name: "Sign out" }).click();
@@ -155,7 +168,7 @@ test("signs in from a deep link, returns to it, and signs out", async ({
 test("wrong credentials stay on the login form and server field errors land on the field", async ({
   page,
   scytaleServer,
-  account,
+  user,
 }) => {
   await page.goto(`${scytaleServer.baseURL}/login`);
 
@@ -174,14 +187,14 @@ test("wrong credentials stay on the login form and server field errors land on t
 
   // Wrong password and unknown email get the same uniform error and no redirect.
   await email.fill("ada@example.com");
-  await page.getByLabel("Password").fill(`${account.password}-wrong`);
+  await page.getByLabel("Password").fill(`${user.password}-wrong`);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(validationToast).toContainText("Invalid email or password.");
   await expect(validationToast.getByRole("button", { name: "Copy request ID" })).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/login");
 
   await email.fill("nobody@example.com");
-  await page.getByLabel("Password").fill(account.password);
+  await page.getByLabel("Password").fill(user.password);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("alert", { name: "Sign in failed" }).last()).toContainText(
     "Invalid email or password.",
@@ -194,13 +207,13 @@ test("wrong credentials stay on the login form and server field errors land on t
 test("refuses an external return address after signing in", async ({
   page,
   scytaleServer,
-  account,
+  user,
 }) => {
   await page.goto(
     `${scytaleServer.baseURL}/login?redirect=${encodeURIComponent("https://evil.example/steal")}`,
   );
-  await page.getByLabel("Email").fill(account.email);
-  await page.getByLabel("Password").fill(account.password);
+  await page.getByLabel("Email").fill(user.email);
+  await page.getByLabel("Password").fill(user.password);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
   const landed = new URL(page.url());
@@ -212,9 +225,9 @@ test("signing out in one tab signs out another tab", async ({
   context,
   page,
   scytaleServer,
-  account,
+  user,
 }) => {
-  await signIn(page, scytaleServer.baseURL, account);
+  await signIn(page, scytaleServer.baseURL, user);
   await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toBeVisible();
 
   const other = await context.newPage();
@@ -231,9 +244,9 @@ test("signing out in one tab signs out another tab", async ({
 test("unknown URLs show the shared not-found message when signed in", async ({
   page,
   scytaleServer,
-  account,
+  user,
 }) => {
-  await signIn(page, scytaleServer.baseURL, account);
+  await signIn(page, scytaleServer.baseURL, user);
   const response = await page.goto(`${scytaleServer.baseURL}/orgs/missing/projects`);
   expect(response?.status()).toBe(200);
   await expect(
@@ -245,7 +258,7 @@ test("unknown URLs show the shared not-found message when signed in", async ({
 test("a failed page load shows an in-content panel with Retry and keeps the layout", async ({
   page,
   scytaleServer,
-  account,
+  user,
 }) => {
   let fail = true;
   await page.route("**/api/v1/instance/status", async (route) => {
@@ -268,7 +281,7 @@ test("a failed page load shows an in-content panel with Retry and keeps the layo
     await route.continue();
   });
 
-  await signIn(page, scytaleServer.baseURL, account);
+  await signIn(page, scytaleServer.baseURL, user);
   await expect(
     page.getByRole("heading", { name: "Could not load the Instance status" }),
   ).toBeVisible();
@@ -291,7 +304,7 @@ test("a failed page load shows an in-content panel with Retry and keeps the layo
 test("a failed chunk load offers Reload and never reloads by itself", async ({
   page,
   scytaleServer,
-  account,
+  user,
 }) => {
   let documentRequests = 0;
   page.on("request", (request) => {
@@ -317,8 +330,8 @@ test("a failed chunk load offers Reload and never reloads by itself", async ({
   });
 
   await page.goto(`${scytaleServer.baseURL}/login`);
-  await page.getByLabel("Email").fill(account.email);
-  await page.getByLabel("Password").fill(account.password);
+  await page.getByLabel("Email").fill(user.email);
+  await page.getByLabel("Password").fill(user.password);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(
     page.getByRole("heading", { name: "A newer version of Scytale is available" }),
@@ -375,19 +388,4 @@ test("leak markers never reach logs, error bodies, headers or the page", async (
   expect(logs).toContain("/api/v1/instance/status");
   expect(logs).toContain('"status":404');
   expect(logs).toContain('"status":422');
-
-  // No page storage holds a credential.
-  const stored = await page.evaluate(() => ({
-    local: Object.keys(window.localStorage),
-    session: Object.keys(window.sessionStorage),
-  }));
-  expect(stored.session).toEqual([]);
-  expect(
-    stored.local.every(
-      (key) =>
-        key === "scytale.theme" ||
-        key === "scytale.sidebar" ||
-        key === "scytale.lastOrganizationId",
-    ),
-  ).toBe(true);
 });

@@ -10,7 +10,8 @@ export function problemOf(error: unknown): Problem | undefined {
     typeof candidate.status !== "number" ||
     typeof candidate.code !== "string" ||
     typeof candidate.detail !== "string" ||
-    typeof candidate.request_id !== "string"
+    typeof candidate.request_id !== "string" ||
+    !Array.isArray(candidate.errors)
   ) {
     return undefined;
   }

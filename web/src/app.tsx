@@ -19,14 +19,24 @@ function handleSessionError(error: unknown, client: QueryClient): void {
 
 export function createQueryClient(): QueryClient {
   let client!: QueryClient;
-  const onError = (error: unknown) => {
-    if (client) {
-      handleSessionError(error, client);
-    }
-  };
   client = new QueryClient({
-    queryCache: new QueryCache({ onError }),
-    mutationCache: new MutationCache({ onError }),
+    queryCache: new QueryCache({
+      onError: (error, query) => {
+        if (query.meta?.ignoreSessionExpiry === true) {
+          return;
+        }
+        if (client) {
+          handleSessionError(error, client);
+        }
+      },
+    }),
+    mutationCache: new MutationCache({
+      onError: (error) => {
+        if (client) {
+          handleSessionError(error, client);
+        }
+      },
+    }),
     defaultOptions: {
       queries: {
         retry: false,

@@ -234,6 +234,30 @@ func TestVerifyPasswordReportsRehashOnlyForIncreasedParameters(t *testing.T) {
 	}
 }
 
+func TestVerifyPasswordRehashesShortSaltOrKey(t *testing.T) {
+	const password = "correct horse battery staple"
+	cases := []struct {
+		name   string
+		salt   []byte
+		keyLen uint32
+	}{
+		{name: "short salt", salt: bytes.Repeat([]byte{0x44}, argon2SaltLen-1), keyLen: argon2KeyLen},
+		{name: "short key", salt: bytes.Repeat([]byte{0x45}, argon2SaltLen), keyLen: argon2KeyLen - 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded := phcString(password, tc.salt, argon2MemoryKiB, argon2Time, argon2Threads, tc.keyLen)
+			ok, rehash, err := verifyPassword(encoded, password)
+			if err != nil {
+				t.Fatalf("verifyPassword() error = %v", err)
+			}
+			if !ok || !rehash {
+				t.Errorf("verifyPassword() = %v/%v, want true/true for a shorter salt or key", ok, rehash)
+			}
+		})
+	}
+}
+
 func TestVerifyPasswordRejectsMalformedOrOutOfBoundsHashes(t *testing.T) {
 	salt := bytes.Repeat([]byte{0x22}, argon2SaltLen)
 	key := bytes.Repeat([]byte{0x33}, argon2KeyLen)

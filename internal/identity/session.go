@@ -65,10 +65,11 @@ type LoginInput struct {
 	RequestInfo
 }
 
-// LoginResult carries the new session token for the cookie. Token is never
+// LoginResult carries the new session token for the cookie. Token is redacted
+// so formatting or logging the result never reveals it, and it is never
 // serialized into a response body.
 type LoginResult struct {
-	Token     string
+	Token     redact.Value
 	ExpiresAt time.Time
 	// MaxAge is the token's lifetime in whole seconds for the cookie Max-Age.
 	MaxAge int
@@ -195,17 +196,37 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	if err := tx.Commit(ctx); err != nil {
 		return LoginResult{}, fmt.Errorf("commit login transaction: %w", err)
 	}
+	maxAge := int(s.webSessionMaxTTL / time.Second)
+	if maxAge < 1 {
+		maxAge = 1
+	}
 	return LoginResult{
-		Token:     token,
+		Token:     redact.New(token),
 		ExpiresAt: expiresAt,
-		MaxAge:    int(s.webSessionMaxTTL / time.Second),
+		MaxAge:    maxAge,
 		User:      userFromRow(user.ID, user.Name, user.Email, user.IsInstanceAdmin),
 	}, nil
 }
 
+// sessionRefreshInterval bounds how often last_seen_at is written: at most
+// once every 5 minutes, and at most half the idle TTL so continuous activity
+// can keep a session alive even with the smallest allowed idle setting.
+func (s *Service) sessionRefreshInterval() time.Duration {
+	interval := lastSeenWriteInterval
+	if half := s.webSessionIdleTTL / 2; half < interval {
+		interval = half
+	}
+	if interval <= 0 {
+		return time.Nanosecond
+	}
+	return interval
+}
+
 // Authenticate validates a web User Session token and returns its Session.
 // A missing, malformed, unknown or expired token is ErrSessionInvalid. While
-// the session is valid, last_seen_at is written at most every 5 minutes.
+// the session is valid, last_seen_at is written at most every 5 minutes, and
+// more often when the idle TTL is short enough that a 5-minute interval would
+// let continuous activity expire.
 func (s *Service) Authenticate(ctx context.Context, token string) (Session, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil || len(raw) != sessionTokenBytes {
@@ -223,10 +244,12 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Session, erro
 	if !now.Before(row.ExpiresAt.Time) || !now.Before(row.LastSeenAt.Time.Add(s.webSessionIdleTTL)) {
 		return Session{}, ErrSessionInvalid
 	}
-	if now.Sub(row.LastSeenAt.Time) >= lastSeenWriteInterval {
-		if err := s.queries.TouchUserSession(ctx, db.TouchUserSessionParams{
+	refreshInterval := s.sessionRefreshInterval()
+	if now.Sub(row.LastSeenAt.Time) >= refreshInterval {
+		if _, err := s.queries.TouchUserSession(ctx, db.TouchUserSessionParams{
 			ID:         row.ID,
 			LastSeenAt: pgtype.Timestamptz{Time: now, Valid: true},
+			Threshold:  pgtype.Timestamptz{Time: now.Add(-refreshInterval), Valid: true},
 		}); err != nil {
 			return Session{}, fmt.Errorf("update User Session activity: %w", err)
 		}

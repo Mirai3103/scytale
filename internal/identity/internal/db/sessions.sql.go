@@ -14,7 +14,7 @@ import (
 const deleteExpiredUserSessions = `-- name: DeleteExpiredUserSessions :execrows
 DELETE FROM user_sessions
 WHERE expires_at <= $1
-   OR last_seen_at <= $2
+   OR (client_type = 'web' AND last_seen_at <= $2)
 `
 
 type DeleteExpiredUserSessionsParams struct {
@@ -116,18 +116,23 @@ func (q *Queries) InsertUserSession(ctx context.Context, arg InsertUserSessionPa
 	return err
 }
 
-const touchUserSession = `-- name: TouchUserSession :exec
+const touchUserSession = `-- name: TouchUserSession :execrows
 UPDATE user_sessions
 SET last_seen_at = $2
 WHERE id = $1
+  AND last_seen_at <= $3::timestamptz
 `
 
 type TouchUserSessionParams struct {
 	ID         pgtype.UUID
 	LastSeenAt pgtype.Timestamptz
+	Threshold  pgtype.Timestamptz
 }
 
-func (q *Queries) TouchUserSession(ctx context.Context, arg TouchUserSessionParams) error {
-	_, err := q.db.Exec(ctx, touchUserSession, arg.ID, arg.LastSeenAt)
-	return err
+func (q *Queries) TouchUserSession(ctx context.Context, arg TouchUserSessionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, touchUserSession, arg.ID, arg.LastSeenAt, arg.Threshold)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

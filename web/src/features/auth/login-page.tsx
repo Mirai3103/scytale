@@ -8,14 +8,11 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { applyFieldErrors } from "@/lib/form-errors";
 import { problemOf } from "@/lib/problem";
-import { showToast } from "@/lib/toast";
+import { dismissToastsByTitle, showToast } from "@/lib/toast";
 import { currentUserQueryKey, useLogin } from "./api";
 import { safeReturnPath } from "./return-path";
-
-// The strict Content Security Policy forbids eval, so Zod must not compile
-// schemas with the Function constructor at runtime.
-z.config({ jitless: true });
 
 const loginSchema = z.object({
   email: z.string().min(1, "Enter your email address."),
@@ -27,6 +24,11 @@ type LoginValues = z.infer<typeof loginSchema>;
 type LoginPageProps = {
   redirect?: string;
 };
+
+const LOGIN_FIELD_LOCATIONS = {
+  email: ["body.email", "email"],
+  password: ["body.password", "password"],
+} as const;
 
 /** Email/password sign-in page. The server is authoritative; field errors map by location. */
 export function LoginPage({ redirect }: LoginPageProps) {
@@ -51,25 +53,18 @@ export function LoginPage({ redirect }: LoginPageProps) {
       const user = await login.mutateAsync({ body: values });
       queryClient.setQueryData(currentUserQueryKey(), user);
       const target = safeReturnPath(redirect);
+      dismissToastsByTitle("Sign in failed");
       reset();
-      await router.history.push(target);
+      await router.navigate({ href: target, replace: true });
     } catch (error) {
       const problem = problemOf(error);
-      let hasFieldError = false;
-      if (problem) {
-        for (const fieldError of problem.errors) {
-          if (fieldError.location === "body.email" || fieldError.location === "email") {
-            setError("email", { type: "server", message: fieldError.message });
-            hasFieldError = true;
-          } else if (
-            fieldError.location === "body.password" ||
-            fieldError.location === "password"
-          ) {
-            setError("password", { type: "server", message: fieldError.message });
-            hasFieldError = true;
-          }
-        }
-      }
+      const hasFieldError = problem
+        ? applyFieldErrors(
+            problem,
+            (field, fieldError) => setError(field, fieldError),
+            LOGIN_FIELD_LOCATIONS,
+          )
+        : false;
       showToast({
         title: "Sign in failed",
         message: problem

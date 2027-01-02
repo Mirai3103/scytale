@@ -17,7 +17,6 @@
 package audit
 
 import (
-	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -131,18 +130,13 @@ type Snapshot struct {
 // to be faked in tests.
 type Options struct {
 	// Logger receives write failures that cannot fail the caller (failure
-	// events) and timer errors. Nil discards them.
+	// events). Nil discards them.
 	Logger *slog.Logger
 	// RetentionDays is SCYTALE_AUDIT_RETENTION_DAYS: 0 keeps Audit Events
 	// forever; otherwise it is at least 30 (the caller passes validated config).
 	RetentionDays int
 	// Now returns the current time. Nil uses time.Now.
 	Now func() time.Time
-	// Maintenance runs from the in-process timer tick after partition
-	// maintenance, so the server keeps one timer for all periodic cleanup
-	// (for example deleting expired User Sessions). A failure is logged by
-	// the timer and returned by Tick; it never stops partition maintenance.
-	Maintenance func(context.Context) error
 }
 
 // Service is the public interface of the audit module.
@@ -151,15 +145,9 @@ type Service struct {
 	logger        *slog.Logger
 	now           func() time.Time
 	retentionDays int
-	maintenance   func(context.Context) error
 
 	mu      sync.Mutex
 	pending map[collapseKey]*pendingFailure
-
-	timerMu sync.Mutex
-	started bool
-	cancel  func()
-	done    chan struct{}
 }
 
 // New returns a Service backed by pool.
@@ -177,7 +165,6 @@ func New(pool *pgxpool.Pool, opts Options) *Service {
 		logger:        logger,
 		now:           now,
 		retentionDays: opts.RetentionDays,
-		maintenance:   opts.Maintenance,
 		pending:       make(map[collapseKey]*pendingFailure),
 	}
 }

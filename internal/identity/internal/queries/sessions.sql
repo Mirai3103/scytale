@@ -17,10 +17,11 @@ JOIN users u ON u.id = s.user_id
 WHERE s.token_hash = $1
   AND s.client_type = 'web';
 
--- name: TouchUserSession :exec
+-- name: TouchUserSession :execrows
 UPDATE user_sessions
 SET last_seen_at = $2
-WHERE id = $1;
+WHERE id = $1
+  AND last_seen_at <= sqlc.arg(threshold)::timestamptz;
 
 -- name: DeleteUserSession :execrows
 DELETE FROM user_sessions
@@ -29,4 +30,4 @@ WHERE id = $1;
 -- name: DeleteExpiredUserSessions :execrows
 DELETE FROM user_sessions
 WHERE expires_at <= $1
-   OR last_seen_at <= $2;
+   OR (client_type = 'web' AND last_seen_at <= $2);

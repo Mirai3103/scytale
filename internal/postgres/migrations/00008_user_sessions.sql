@@ -22,6 +22,10 @@ CREATE TABLE user_sessions (
 );
 
 CREATE INDEX user_sessions_user_id_idx ON user_sessions (user_id);
+-- Periodic cleanup scans expires_at for every client type and last_seen_at
+-- only for idle web sessions.
+CREATE INDEX user_sessions_expires_at_idx ON user_sessions (expires_at);
+CREATE INDEX user_sessions_client_type_last_seen_at_idx ON user_sessions (client_type, last_seen_at);
 
 INSERT INTO schema_release (version, migration, minimum_release) VALUES
     (8, '00008_user_sessions', '0.1.0');

@@ -283,10 +283,11 @@ func apiConfig() huma.Config {
 	}
 	cfg.Components.SecuritySchemes = map[string]*huma.SecurityScheme{
 		sessionSecurityScheme: {
-			Type:        "apiKey",
-			In:          "cookie",
-			Name:        "__Host-scytale_session",
-			Description: "Web User Session cookie. The name is scytale_session when SCYTALE_COOKIE_SECURE=false.",
+			Type: "apiKey",
+			In:   "cookie",
+			Name: secureSessionCookieName,
+			Description: "Web User Session cookie. The name is " + plainSessionCookieName +
+				" when SCYTALE_COOKIE_SECURE=false.",
 		},
 		bearerSecurityScheme: {
 			Type:         "http",
@@ -418,38 +419,35 @@ func sessionFromContext(ctx context.Context) (identity.Session, bool) {
 }
 
 func (a *API) sessionCookieName() string {
-	if a.cookieSecure {
-		return secureSessionCookieName
+	if a.cookieInsecure {
+		return plainSessionCookieName
 	}
-	return plainSessionCookieName
+	return secureSessionCookieName
 }
 
-func (a *API) sessionCookie(token string, expiresAt time.Time, maxAge int) http.Cookie {
-	//nolint:gosec // Secure follows SCYTALE_COOKIE_SECURE; HttpOnly and SameSite are always set.
+func (a *API) newSessionCookie(value string, expiresAt time.Time, maxAge int) http.Cookie {
+	//nolint:gosec // Secure is on unless CookieInsecure was explicitly set; HttpOnly and SameSite are always set.
 	return http.Cookie{
 		Name:     a.sessionCookieName(),
-		Value:    token,
+		Value:    value,
 		Path:     "/",
 		Expires:  expiresAt.UTC(),
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		Secure:   a.cookieSecure,
+		Secure:   !a.cookieInsecure,
 		SameSite: http.SameSiteLaxMode,
 	}
 }
 
-func (a *API) clearSessionCookie() http.Cookie {
-	//nolint:gosec // Secure follows SCYTALE_COOKIE_SECURE; HttpOnly and SameSite are always set.
-	return http.Cookie{
-		Name:     a.sessionCookieName(),
-		Value:    "",
-		Path:     "/",
-		Expires:  time.Unix(0, 0).UTC(),
-		MaxAge:   -1,
-		HttpOnly: true,
-		Secure:   a.cookieSecure,
-		SameSite: http.SameSiteLaxMode,
+func (a *API) sessionCookie(token string, expiresAt time.Time, maxAge int) http.Cookie {
+	if maxAge < 1 {
+		maxAge = 1
 	}
+	return a.newSessionCookie(token, expiresAt, maxAge)
+}
+
+func (a *API) clearSessionCookie() http.Cookie {
+	return a.newSessionCookie("", time.Unix(0, 0).UTC(), -1)
 }
 
 // registerAuth registers sign-in, sign-out and "who am I". The session token
@@ -472,7 +470,7 @@ func registerAuth(api *API) {
 			return nil, err
 		}
 		return &loginOutput{
-			SetCookie: api.sessionCookie(result.Token, result.ExpiresAt, result.MaxAge),
+			SetCookie: api.sessionCookie(result.Token.Reveal(), result.ExpiresAt, result.MaxAge),
 			Body:      userBodyFrom(result.User),
 		}, nil
 	})

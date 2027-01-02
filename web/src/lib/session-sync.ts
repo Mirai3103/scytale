@@ -57,3 +57,11 @@ export function subscribeLogout(listener: Listener): () => void {
 export function broadcastLogout(): void {
   ensureChannel()?.postMessage({ type: "logout" } satisfies AuthMessage);
 }
+
+/** Close the shared channel and drop listeners; used between tests. */
+export function resetSessionSync(): void {
+  channel?.close();
+  channel = undefined;
+  unauthorizedListeners.clear();
+  logoutListeners.clear();
+}

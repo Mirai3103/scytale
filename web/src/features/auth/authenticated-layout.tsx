@@ -22,6 +22,9 @@ function SignOutButton() {
       await router.navigate({ to: "/login", search: {}, replace: true });
     } catch (error) {
       if (isSessionExpired(error)) {
+        queryClient.clear();
+        broadcastLogout();
+        await router.navigate({ to: "/login", search: {}, replace: true });
         return;
       }
       const problem = problemOf(error);

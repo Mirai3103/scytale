@@ -142,3 +142,36 @@ func TestUserSessionsSchemaEnforcesTokenHashesTypesAndCascades(t *testing.T) {
 		t.Errorf("sessions = %d after deleting the User, want 0 (ON DELETE CASCADE)", sessions)
 	}
 }
+
+func TestUserSessionsSchemaHasActivityAndCleanupIndexes(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	rows, err := pool.Query(ctx, `
+		SELECT indexname
+		FROM pg_indexes
+		WHERE schemaname = current_schema() AND tablename = 'user_sessions'`)
+	if err != nil {
+		t.Fatalf("list user_sessions indexes: %v", err)
+	}
+	defer rows.Close()
+	got := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("read index name: %v", err)
+		}
+		got[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list user_sessions indexes: %v", err)
+	}
+	for _, want := range []string{
+		"user_sessions_user_id_idx",
+		"user_sessions_expires_at_idx",
+		"user_sessions_client_type_last_seen_at_idx",
+	} {
+		if !got[want] {
+			t.Errorf("missing index %s; indexes = %v", want, got)
+		}
+	}
+}

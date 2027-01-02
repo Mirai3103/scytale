@@ -329,7 +329,7 @@ func TestRequestLogsUseMatchedRoutePatternInsteadOfRawPath(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/organizations/"+markers.Key, nil)
-	req.Header.Set("Cookie", "scytale_session=test-session")
+	req.Header.Set("Cookie", "__Host-scytale_session=test-session")
 	api.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("templated route status = %d, want 200 (%s)", rec.Code, rec.Body.String())
@@ -531,17 +531,17 @@ func TestNoOperationLeaksPlantedMarkers(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login?token="+url.QueryEscape(markers.Token), strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", "Bearer "+markers.Token)
-			req.Header.Set("Cookie", "scytale_session="+markers.Password)
+			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)
 			return req
 		},
 		"POST /api/v1/auth/logout": func(markers testleak.Markers) *http.Request {
 			req := leakRequest(http.MethodPost, "/api/v1/auth/logout?token="+url.QueryEscape(markers.Token), markers)
-			req.Header.Set("Cookie", "scytale_session="+markers.Password)
+			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)
 			return req
 		},
 		"GET /api/v1/users/me": func(markers testleak.Markers) *http.Request {
 			req := leakRequest(http.MethodGet, "/api/v1/users/me?token="+url.QueryEscape(markers.Token), markers)
-			req.Header.Set("Cookie", "scytale_session="+markers.Password)
+			req.Header.Set("Cookie", "__Host-scytale_session="+markers.Password)
 			return req
 		},
 	}

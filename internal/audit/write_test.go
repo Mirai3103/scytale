@@ -381,10 +381,9 @@ func TestSummaryFlushIgnoresCancelledCallerContext(t *testing.T) {
 	}
 }
 
-func TestShutdownFlushesPendingCountsAndStopsTimer(t *testing.T) {
+func TestShutdownFlushesPendingCounts(t *testing.T) {
 	ctx := context.Background()
 	svc, pool, _, _ := setupService(t, time.Date(2026, 1, 10, 10, 0, 10, 0, time.UTC), 365)
-	svc.Start()
 	t.Cleanup(func() { svc.Shutdown(context.Background()) })
 	unknown := audit.Actor{Kind: audit.ActorUnauthenticated}
 	target := audit.Target{Name: audit.TargetUnknownAccount}

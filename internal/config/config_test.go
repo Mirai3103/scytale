@@ -789,6 +789,118 @@ func TestParseValidValues(t *testing.T) {
 	}
 }
 
+func TestParseNormalizesPublicURLAndTrustedOrigins(t *testing.T) {
+	cfg, warnings, err := parse(t, baseEnv(
+		"SCYTALE_PUBLIC_URL=HTTPS://Scytale.Example.Com:443",
+		"SCYTALE_TRUSTED_ORIGINS=HTTPS://App.Example.Com:443, HTTP://Localhost:80, http://LOCALHOST:5173, http://[::1]:80, https://[2001:DB8::1]:443",
+	))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("warnings = %v, want none", warnings)
+	}
+	if got, want := cfg.PublicURL.String(), "https://scytale.example.com"; got != want {
+		t.Errorf("PublicURL = %q, want %q", got, want)
+	}
+	wantOrigins := "https://app.example.com,http://localhost,http://localhost:5173,http://[::1],https://[2001:db8::1]"
+	if got := strings.Join(cfg.TrustedOrigins, ","); got != wantOrigins {
+		t.Errorf("TrustedOrigins = %q, want %q", got, wantOrigins)
+	}
+
+	cfg, _, err = parse(t, baseEnv("SCYTALE_PUBLIC_URL=https://Scytale.Example.Com:8443"))
+	if err != nil {
+		t.Fatalf("Parse() with non-default port error = %v", err)
+	}
+	if got, want := cfg.PublicURL.String(), "https://scytale.example.com:8443"; got != want {
+		t.Errorf("PublicURL with non-default port = %q, want %q", got, want)
+	}
+}
+
+func TestParseRejectsInvalidTrustedOrigins(t *testing.T) {
+	for _, origin := range []string{
+		"https://example.com/path",
+		"https://example.com:bad",
+		"ftp://example.com",
+		"https://user@example.com",
+		"https://example.com?x=1",
+		"https://example.com#fragment",
+	} {
+		t.Run(origin, func(t *testing.T) {
+			_, _, err := parse(t, baseEnv("SCYTALE_TRUSTED_ORIGINS="+origin))
+			if err == nil {
+				t.Fatal("Parse() error = nil, want invalid origin error")
+			}
+			if !strings.Contains(err.Error(), "SCYTALE_TRUSTED_ORIGINS") {
+				t.Errorf("error %q does not name SCYTALE_TRUSTED_ORIGINS", err)
+			}
+			if strings.Contains(err.Error(), origin) {
+				t.Errorf("error %q leaks the invalid origin value", err)
+			}
+		})
+	}
+}
+
+func TestParseWebSessionTTLBounds(t *testing.T) {
+	cfg, _, err := parse(t, baseEnv(
+		"SCYTALE_WEB_SESSION_IDLE_TTL=10m",
+		"SCYTALE_WEB_SESSION_MAX_TTL=1s",
+	))
+	if err != nil {
+		t.Fatalf("Parse() with minimum valid TTLs error = %v", err)
+	}
+	if cfg.WebSessionIdleTTL != 10*time.Minute || cfg.WebSessionMaxTTL != time.Second {
+		t.Errorf("TTLs = %v/%v, want 10m/1s", cfg.WebSessionIdleTTL, cfg.WebSessionMaxTTL)
+	}
+
+	for _, tc := range []struct {
+		name string
+		env  string
+	}{
+		{"idle below minimum", "SCYTALE_WEB_SESSION_IDLE_TTL=9m59s"},
+		{"idle at five minutes", "SCYTALE_WEB_SESSION_IDLE_TTL=5m"},
+		{"idle not a duration", "SCYTALE_WEB_SESSION_IDLE_TTL=soon"},
+		{"idle negative", "SCYTALE_WEB_SESSION_IDLE_TTL=-10m"},
+		{"max sub-second", "SCYTALE_WEB_SESSION_MAX_TTL=999ms"},
+		{"max zero", "SCYTALE_WEB_SESSION_MAX_TTL=0s"},
+		{"max negative", "SCYTALE_WEB_SESSION_MAX_TTL=-1s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parse(t, baseEnv(tc.env))
+			if err == nil {
+				t.Fatal("Parse() error = nil, want TTL bound error")
+			}
+			setting := strings.SplitN(tc.env, "=", 2)[0]
+			if !strings.Contains(err.Error(), setting) {
+				t.Errorf("error %q does not name %s", err, setting)
+			}
+			value := strings.SplitN(tc.env, "=", 2)[1]
+			if strings.Contains(err.Error(), value) {
+				t.Errorf("error %q leaks the invalid TTL value %q", err, value)
+			}
+		})
+	}
+
+	_, _, err = parse(t, baseEnv(
+		"SCYTALE_WEB_SESSION_IDLE_TTL=5m1s",
+		"SCYTALE_WEB_SESSION_MAX_TTL=100ms",
+	))
+	if err == nil {
+		t.Fatal("Parse() with two invalid TTLs error = nil, want both reported")
+	}
+	msg := err.Error()
+	for _, setting := range []string{"SCYTALE_WEB_SESSION_IDLE_TTL", "SCYTALE_WEB_SESSION_MAX_TTL"} {
+		if !strings.Contains(msg, setting) {
+			t.Errorf("error %q does not name %s", msg, setting)
+		}
+	}
+	for _, value := range []string{"5m1s", "100ms"} {
+		if strings.Contains(msg, value) {
+			t.Errorf("error %q leaks invalid value %q", msg, value)
+		}
+	}
+}
+
 func TestParseRejectsInvalidValues(t *testing.T) {
 	tests := []struct {
 		name string

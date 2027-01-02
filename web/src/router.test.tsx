@@ -1,31 +1,18 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { render, screen, waitFor } from "@testing-library/react";
-import { HttpResponse, http } from "msw";
+import { http } from "msw";
 import { describe, expect, it } from "vitest";
 import { configureApiClient } from "./api/client";
 import { createQueryClient } from "./app";
 import { Toaster } from "./components/toaster";
 import { createAppRouter } from "./router";
-import { problem } from "./test/fixtures";
-import { server } from "./test/server";
+import { server, signedOutResponse } from "./test/server";
 
 configureApiClient();
 
 function signedOut() {
-  server.use(
-    http.get("/api/v1/users/me", () =>
-      HttpResponse.json(
-        problem({
-          status: 401,
-          code: "unauthenticated",
-          title: "Unauthorized",
-          detail: "Authentication is required.",
-        }),
-        { status: 401 },
-      ),
-    ),
-  );
+  server.use(http.get("/api/v1/users/me", () => signedOutResponse()));
 }
 
 function renderAt(path: string) {
@@ -73,5 +60,28 @@ describe("app routing", () => {
     expect(
       await screen.findByRole("heading", { name: "Not found, or you don't have access" }),
     ).toBeInTheDocument();
+  });
+
+  it("redirects a signed-in User away from /login to the requested safe path", async () => {
+    const { router } = renderAt("/login?redirect=%2Forgs%2Fabc%2Fprojects");
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/orgs/abc/projects");
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Not found, or you don't have access" }),
+    ).toBeInTheDocument();
+  });
+
+  it("redirects a signed-in User on /login to / when the return path is missing or external", async () => {
+    const missing = renderAt("/login");
+    await waitFor(() => {
+      expect(missing.router.state.location.pathname).toBe("/");
+    });
+    missing.unmount();
+
+    const external = renderAt("/login?redirect=https%3A%2F%2Fevil.example%2Fsteal");
+    await waitFor(() => {
+      expect(external.router.state.location.pathname).toBe("/");
+    });
   });
 });

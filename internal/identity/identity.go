@@ -33,7 +33,9 @@ type Options struct {
 	// time.Now.
 	Now func() time.Time
 	// WebSessionIdleTTL and WebSessionMaxTTL bound a web User Session. Zero
-	// uses the spec defaults (7 idle days and 30 days in total).
+	// uses the spec defaults (7 idle days and 30 days in total). The service
+	// refreshes last_seen_at at most every 5 minutes and at most half the idle
+	// TTL, and clamps a sub-second max TTL to one second.
 	WebSessionIdleTTL time.Duration
 	WebSessionMaxTTL  time.Duration
 }
@@ -62,6 +64,9 @@ func New(pool *pgxpool.Pool, opts Options) *Service {
 	maxTTL := opts.WebSessionMaxTTL
 	if maxTTL <= 0 {
 		maxTTL = defaultWebSessionMaxTTL
+	}
+	if maxTTL < time.Second {
+		maxTTL = time.Second
 	}
 	return &Service{
 		pool:              pool,

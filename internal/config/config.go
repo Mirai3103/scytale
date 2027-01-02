@@ -44,11 +44,16 @@ const (
 	defaultLogLevel           = "info"
 	defaultWebSessionIdleTTL  = 7 * 24 * time.Hour
 	defaultWebSessionMaxTTL   = 30 * 24 * time.Hour
-	minAuditRetentionDays     = 30
-	fileSuffix                = "_FILE"
-	envPrefix                 = "SCYTALE_"
-	verifyFull                = "verify-full"
-	rootKeyBytes              = 32
+	// minWebSessionIdleTTL leaves room for the 5-minute last_seen_at refresh
+	// interval (capped at half the idle TTL by the identity service).
+	minWebSessionIdleTTL = 10 * time.Minute
+	// minWebSessionMaxTTL keeps the cookie Max-Age at least one second.
+	minWebSessionMaxTTL   = time.Second
+	minAuditRetentionDays = 30
+	fileSuffix            = "_FILE"
+	envPrefix             = "SCYTALE_"
+	verifyFull            = "verify-full"
+	rootKeyBytes          = 32
 )
 
 // Config is the validated server configuration. Secret settings use
@@ -66,8 +71,12 @@ type Config struct {
 	AuditRetentionDays int
 	ListenAddr         string
 	LogLevel           slog.Level
-	WebSessionIdleTTL  time.Duration
-	WebSessionMaxTTL   time.Duration
+	// WebSessionIdleTTL is the web idle timeout; it must be at least 10m so
+	// last_seen_at can refresh before the session expires.
+	WebSessionIdleTTL time.Duration
+	// WebSessionMaxTTL is the web absolute timeout; it must be at least 1s so
+	// the cookie Max-Age is never zero.
+	WebSessionMaxTTL time.Duration
 }
 
 // BootstrapTokenRequired reports whether browser setup requires a bootstrap
@@ -447,8 +456,8 @@ func ParseServer(environ []string, readFile func(string) ([]byte, error)) (Confi
 
 	if value, ok := resolve(envWebSessionIdleTTL, false); ok {
 		d, err := time.ParseDuration(value)
-		if err != nil || d <= 0 {
-			addProblem("%s: must be a positive duration", envWebSessionIdleTTL)
+		if err != nil || d < minWebSessionIdleTTL {
+			addProblem("%s: must be at least %s", envWebSessionIdleTTL, minWebSessionIdleTTL)
 		} else {
 			cfg.WebSessionIdleTTL = d
 		}
@@ -456,8 +465,8 @@ func ParseServer(environ []string, readFile func(string) ([]byte, error)) (Confi
 
 	if value, ok := resolve(envWebSessionMaxTTL, false); ok {
 		d, err := time.ParseDuration(value)
-		if err != nil || d <= 0 {
-			addProblem("%s: must be a positive duration", envWebSessionMaxTTL)
+		if err != nil || d < minWebSessionMaxTTL {
+			addProblem("%s: must be at least %s", envWebSessionMaxTTL, minWebSessionMaxTTL)
 		} else {
 			cfg.WebSessionMaxTTL = d
 		}
@@ -749,17 +758,40 @@ func validatePublicURL(raw string, cookieSecure bool) (*url.URL, string) {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return nil, "must not include a query or fragment"
 	}
-	switch u.Scheme {
+	switch strings.ToLower(u.Scheme) {
 	case "https":
+		canonicalizeURLHost(u)
 		return u, ""
 	case "http":
 		if isLoopbackHost(u.Hostname()) || !cookieSecure {
+			canonicalizeURLHost(u)
 			return u, ""
 		}
 		return nil, "must use https unless the host is loopback or SCYTALE_COOKIE_SECURE=false"
 	default:
 		return nil, "must use https unless the host is loopback or SCYTALE_COOKIE_SECURE=false"
 	}
+}
+
+// canonicalizeURLHost lowercases the scheme and host and drops an explicit
+// default port (https:443, http:80) so configured origins compare equal to
+// the lowercase, default-port-free Origin header browsers send. IPv6 hosts
+// keep their brackets and non-default ports are preserved.
+func canonicalizeURLHost(u *url.URL) {
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	switch {
+	case port != "":
+		host = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		host = "[" + host + "]"
+	}
+	u.Scheme = scheme
+	u.Host = host
 }
 
 func parseTrustedProxies(raw string) ([]netip.Prefix, string) {
@@ -787,9 +819,14 @@ func parseTrustedOrigins(raw string) ([]string, string) {
 	for i, part := range parts {
 		part = strings.TrimSpace(part)
 		u, err := url.Parse(part)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		if err != nil {
 			return nil, fmt.Sprintf("entry %d must be an origin", i+1)
 		}
+		scheme := strings.ToLower(u.Scheme)
+		if (scheme != "http" && scheme != "https") || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return nil, fmt.Sprintf("entry %d must be an origin", i+1)
+		}
+		canonicalizeURLHost(u)
 		origins = append(origins, u.Scheme+"://"+u.Host)
 	}
 	return origins, ""

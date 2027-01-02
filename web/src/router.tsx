@@ -2,13 +2,16 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  Navigate,
   Outlet,
   type RouterHistory,
 } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
 import { PageLoading } from "@/components/page-loading";
+import { useCurrentUser } from "@/features/auth/api";
 import { AuthSync } from "@/features/auth/auth-sync";
 import { AuthenticatedLayout } from "@/features/auth/authenticated-layout";
+import { safeReturnPath } from "@/features/auth/return-path";
 import { NotFoundPage } from "@/routes/not-found-page";
 import { RouteErrorBoundary } from "@/routes/route-error-boundary";
 
@@ -51,6 +54,13 @@ const rootRoute = createRootRoute({
 
 function LoginRoute() {
   const search = loginRoute.useSearch();
+  const currentUser = useCurrentUser({ ignoreSessionExpiry: true });
+  if (currentUser.isPending) {
+    return <PageLoading />;
+  }
+  if (currentUser.isSuccess) {
+    return <Navigate to={safeReturnPath(search.redirect)} replace />;
+  }
   return (
     <Suspense fallback={<PageLoading />}>
       <LoginPage redirect={search.redirect} />

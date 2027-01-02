@@ -23,6 +23,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/keyring"
 	"github.com/Mirai3103/scytale/internal/logging"
+	"github.com/Mirai3103/scytale/internal/maintenance"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/redact"
 	"github.com/Mirai3103/scytale/internal/tenancy"
@@ -34,13 +35,14 @@ import (
 )
 
 const (
-	drainPeriod       = 5 * time.Second
-	inflightTimeout   = 20 * time.Second
-	auditFlushTimeout = 5 * time.Second
-	readHeaderTimeout = 10 * time.Second
-	readTimeout       = 15 * time.Second
-	writeTimeout      = 30 * time.Second
-	idleTimeout       = 60 * time.Second
+	drainPeriod            = 5 * time.Second
+	inflightTimeout        = 20 * time.Second
+	auditFlushTimeout      = 5 * time.Second
+	maintenanceStopTimeout = 5 * time.Second
+	readHeaderTimeout      = 10 * time.Second
+	readTimeout            = 15 * time.Second
+	writeTimeout           = 30 * time.Second
+	idleTimeout            = 60 * time.Second
 )
 
 // version is the server's release identity, set at link time with
@@ -522,26 +524,43 @@ func serve(
 	if err != nil {
 		return err
 	}
-	var identityService *identity.Service
 	auditService := audit.New(pool, audit.Options{
 		Logger:        logger,
 		RetentionDays: cfg.AuditRetentionDays,
-		// The single in-process timer also deletes expired User Sessions.
-		Maintenance: func(ctx context.Context) error {
-			if identityService == nil {
-				return nil
-			}
-			_, err := identityService.CleanupExpiredSessions(ctx)
-			return err
-		},
 	})
-	// Shutdown stops the audit timer and writes pending failure counts before
-	// the pool closes. Defers run last-in first-out, so this runs before
-	// pool.Close.
+	// Shutdown writes pending failure counts before the pool closes. Defers
+	// run last-in first-out, so this runs before pool.Close.
 	defer func() {
 		flushCtx, cancel := context.WithTimeout(context.Background(), auditFlushTimeout)
 		defer cancel()
 		auditService.Shutdown(flushCtx)
+	}()
+	identityService := identity.New(pool, identity.Options{
+		Audit:             auditService,
+		Tenancy:           tenancy.New(pool, tenancy.Options{Audit: auditService}),
+		WebSessionIdleTTL: cfg.WebSessionIdleTTL,
+		WebSessionMaxTTL:  cfg.WebSessionMaxTTL,
+	})
+	maintenanceRunner := maintenance.New(maintenance.Options{
+		Pool:   pool,
+		Logger: logger,
+		Tasks: []maintenance.Task{
+			{Name: "audit", Run: auditService.Tick},
+			{Name: "user-sessions", Run: func(ctx context.Context) error {
+				_, err := identityService.CleanupExpiredSessions(ctx)
+				return err
+			}},
+		},
+	})
+	// The maintenance timer stops before pending audit failure summaries are
+	// flushed and before the pool closes. Defers run last-in first-out, so
+	// this runs before the audit shutdown above.
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), maintenanceStopTimeout)
+		defer cancel()
+		if err := maintenanceRunner.Stop(stopCtx); err != nil {
+			logger.Error("maintenance timer stop failed", slog.String("error", err.Error()))
+		}
 	}()
 
 	health := httpapi.NewHealth(func(ctx context.Context) error {
@@ -559,18 +578,12 @@ func serve(
 	if err != nil {
 		return fmt.Errorf("listen on configured address: %w", err)
 	}
-	identityService = identity.New(pool, identity.Options{
-		Audit:             auditService,
-		Tenancy:           tenancy.New(pool, tenancy.Options{Audit: auditService}),
-		WebSessionIdleTTL: cfg.WebSessionIdleTTL,
-		WebSessionMaxTTL:  cfg.WebSessionMaxTTL,
-	})
 	api := httpapi.New(httpapi.Options{
 		Logger:                 logger,
 		Health:                 health,
 		Instance:               identityService,
 		Sessions:               identityService,
-		CookieSecure:           cfg.CookieSecure,
+		CookieInsecure:         !cfg.CookieSecure,
 		PublicURL:              cfg.PublicURL,
 		TrustedOrigins:         cfg.TrustedOrigins,
 		BootstrapTokenRequired: cfg.BootstrapTokenRequired(),
@@ -636,7 +649,7 @@ func serve(
 		logger.Info("startup completed while shutting down")
 	default:
 		health.MarkReady()
-		auditService.Start()
+		maintenanceRunner.Start()
 		logger.Info("server ready")
 	}
 

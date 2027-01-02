@@ -103,9 +103,11 @@ type Options struct {
 	// required.
 	Sessions Sessions
 
-	// CookieSecure controls the Secure attribute and the cookie name:
-	// __Host-scytale_session when true, scytale_session when false.
-	CookieSecure bool
+	// CookieInsecure opts out of the Secure attribute and the __Host- cookie
+	// prefix: scytale_session is used when true. The zero value is secure
+	// (__Host-scytale_session with Secure), so forgetting this option fails
+	// closed.
+	CookieInsecure bool
 
 	// PublicURL is the configured public address of the Instance. Its origin
 	// is trusted for cross-origin protection.
@@ -122,14 +124,14 @@ type Options struct {
 // API is the complete HTTP surface: health endpoints, versioned operations and
 // the generated OpenAPI specification.
 type API struct {
-	huma         huma.API
-	handler      http.Handler
-	logger       *slog.Logger
-	operations   []OperationInfo
-	ui           http.Handler
-	sessions     Sessions
-	cookieSecure bool
-	crossOrigin  *http.CrossOriginProtection
+	huma           huma.API
+	handler        http.Handler
+	logger         *slog.Logger
+	operations     []OperationInfo
+	ui             http.Handler
+	sessions       Sessions
+	cookieInsecure bool
+	crossOrigin    *http.CrossOriginProtection
 }
 
 // New builds the API and registers every operation.
@@ -145,24 +147,31 @@ func New(opts Options) *API {
 	}
 	protection := http.NewCrossOriginProtection()
 	if opts.PublicURL != nil {
-		origin := opts.PublicURL.Scheme + "://" + opts.PublicURL.Host
+		origin, err := canonicalOriginFromURL(opts.PublicURL)
+		if err != nil {
+			panic("httpapi: invalid PublicURL origin")
+		}
 		if err := protection.AddTrustedOrigin(origin); err != nil {
 			panic("httpapi: invalid PublicURL origin")
 		}
 	}
-	for _, origin := range opts.TrustedOrigins {
+	for _, rawOrigin := range opts.TrustedOrigins {
+		origin, err := parseCanonicalOrigin(rawOrigin)
+		if err != nil {
+			panic("httpapi: invalid trusted origin")
+		}
 		if err := protection.AddTrustedOrigin(origin); err != nil {
 			panic("httpapi: invalid trusted origin")
 		}
 	}
 	mux := http.NewServeMux()
 	api := &API{
-		huma:         humago.New(mux, apiConfig()),
-		logger:       opts.Logger,
-		ui:           opts.UI,
-		sessions:     opts.Sessions,
-		cookieSecure: opts.CookieSecure,
-		crossOrigin:  protection,
+		huma:           humago.New(mux, apiConfig()),
+		logger:         opts.Logger,
+		ui:             opts.UI,
+		sessions:       opts.Sessions,
+		cookieInsecure: opts.CookieInsecure,
+		crossOrigin:    protection,
 	}
 	mux.HandleFunc("/", api.fallback)
 	registerHealth(api, opts.Health)
@@ -237,11 +246,55 @@ func (a *API) withCrossOriginProtection(next http.Handler) http.Handler {
 	})
 }
 
+// canonicalOriginFromURL returns the lowercase scheme://host origin with an
+// explicit default port removed. IPv6 hosts keep their brackets.
+func canonicalOriginFromURL(u *url.URL) (string, error) {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("origin scheme must be http or https")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", errors.New("origin host is required")
+	}
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	switch {
+	case port != "":
+		host = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host, nil
+}
+
+// parseCanonicalOrigin validates that raw is an origin and canonicalizes it
+// the same way browsers write the Origin header.
+func parseCanonicalOrigin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", errors.New("not an origin")
+	}
+	return canonicalOriginFromURL(u)
+}
+
 // operationFor returns the registered operation matching method and path.
+// HTTP HEAD reaches the ServeMux through the GET pattern, so a HEAD request
+// without an explicit HEAD operation resolves the GET operation and gets its
+// authentication mode.
 func (a *API) operationFor(method, requestPath string) (OperationInfo, bool) {
 	for _, info := range a.operations {
 		if info.Method == method && pathMatches(info.Path, requestPath) {
 			return info, true
+		}
+	}
+	if method == http.MethodHead {
+		for _, info := range a.operations {
+			if info.Method == http.MethodGet && pathMatches(info.Path, requestPath) {
+				return info, true
+			}
 		}
 	}
 	return OperationInfo{}, false

@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll } from "vitest";
+import { resetSessionSync } from "../lib/session-sync";
+import { clearToasts } from "../lib/toast";
+import "../lib/zod-config";
 import { installMatchMedia, resetMatchMedia } from "./match-media";
 import { server } from "./server";
 
@@ -13,6 +16,8 @@ beforeAll(() => {
 afterEach(() => {
   server.resetHandlers();
   cleanup();
+  resetSessionSync();
+  clearToasts();
   resetMatchMedia();
   installMatchMedia();
   window.localStorage.clear();

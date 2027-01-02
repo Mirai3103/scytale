@@ -2,13 +2,17 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { configureApiClient } from "@/api/client";
+import { getReadyzOptions } from "@/api/generated/@tanstack/react-query.gen";
 import { createQueryClient } from "@/app";
 import { Toaster } from "@/components/toaster";
+import { resetSessionSync } from "@/lib/session-sync";
 import { createAppRouter } from "@/router";
 import { storedValueCount } from "@/test/browser-storage";
 import { problem } from "@/test/fixtures";
+import { server, signedOutResponse } from "@/test/server";
 
 configureApiClient();
 
@@ -56,11 +60,15 @@ class FakeBroadcastChannel {
 }
 
 beforeEach(() => {
+  resetSessionSync();
+  FakeBroadcastChannel.all.clear();
   vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  resetSessionSync();
+  FakeBroadcastChannel.all.clear();
 });
 
 function renderAt(path: string) {
@@ -82,18 +90,25 @@ describe("signed-in session handling", () => {
     expect(await screen.findByRole("heading", { name: "Scytale", level: 1 })).toBeInTheDocument();
     queryClient.setQueryData(["cached-data"], "should be cleared");
 
-    const unauthorized = problem({
+    server.use(
+      http.get("/api/v1/users/me", () => signedOutResponse()),
+      http.get("/readyz", () =>
+        HttpResponse.json(
+          problem({
+            status: 401,
+            code: "unauthenticated",
+            detail: "Authentication is required.",
+            request_id: "req-expired-1",
+          }),
+          { status: 401 },
+        ),
+      ),
+    );
+    await expect(queryClient.fetchQuery(getReadyzOptions())).rejects.toMatchObject({
       status: 401,
       code: "unauthenticated",
-      detail: "Authentication is required.",
       request_id: "req-expired-1",
     });
-    await expect(
-      queryClient.fetchQuery({
-        queryKey: ["protected-page-data"],
-        queryFn: () => Promise.reject(unauthorized),
-      }),
-    ).rejects.toBe(unauthorized);
 
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/login");
@@ -108,6 +123,7 @@ describe("signed-in session handling", () => {
     expect(await screen.findByRole("heading", { name: "Scytale", level: 1 })).toBeInTheDocument();
     queryClient.setQueryData(["cached-data"], "should be cleared");
 
+    server.use(http.get("/api/v1/users/me", () => signedOutResponse()));
     const otherTab = new FakeBroadcastChannel("scytale.auth");
     otherTab.postMessage({ type: "logout" });
 
@@ -124,6 +140,7 @@ describe("signed-in session handling", () => {
     expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
     queryClient.setQueryData(["cached-data"], "should be cleared");
 
+    server.use(http.get("/api/v1/users/me", () => signedOutResponse()));
     const otherTab = new FakeBroadcastChannel("scytale.auth");
     const received: unknown[] = [];
     otherTab.addEventListener("message", (event) => {
@@ -140,5 +157,43 @@ describe("signed-in session handling", () => {
       expect(received).toEqual([{ type: "logout" }]);
     });
     expect(storedValueCount()).toBe(0);
+  });
+
+  it("broadcasts logout and clears the cache when sign-out gets 401 for an expired session", async () => {
+    const user = userEvent.setup();
+    const { router, queryClient } = renderAt("/");
+    expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
+    queryClient.setQueryData(["cached-data"], "should be cleared");
+
+    server.use(
+      http.post("/api/v1/auth/logout", () =>
+        HttpResponse.json(
+          problem({
+            status: 401,
+            code: "unauthenticated",
+            detail: "Authentication is required.",
+            request_id: "req-ended-1",
+          }),
+          { status: 401 },
+        ),
+      ),
+      http.get("/api/v1/users/me", () => signedOutResponse()),
+    );
+    const otherTab = new FakeBroadcastChannel("scytale.auth");
+    const received: unknown[] = [];
+    otherTab.addEventListener("message", (event) => {
+      received.push((event as MessageEvent).data);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/login");
+    });
+    expect(queryClient.getQueryData(["cached-data"])).toBeUndefined();
+    await waitFor(() => {
+      expect(received).toEqual([{ type: "logout" }]);
+    });
+    expect(await screen.findByRole("heading", { name: "Sign in", level: 1 })).toBeInTheDocument();
   });
 });

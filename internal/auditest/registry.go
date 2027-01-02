@@ -384,6 +384,9 @@ func setupUserLogout(ctx context.Context, env Env) error {
 	if err := bootstrapAuditestUser(ctx, env); err != nil {
 		return fmt.Errorf("bootstrap User for logout failure case: %w", err)
 	}
+	// This first session is intentionally left untouched. runUserLogout logs
+	// in a second time, so verifyUserLogoutRolledBack proves Logout removes
+	// only the session it was asked to end and leaves the other one intact.
 	_, err := newIdentityService(env).Login(ctx, identity.LoginInput{
 		Email:       auditestUserEmail,
 		Password:    redact.New(auditestUserPassword),
@@ -402,7 +405,7 @@ func runUserLogout(ctx context.Context, env Env) error {
 	if err != nil {
 		return fmt.Errorf("log in before logout: %w", err)
 	}
-	session, err := service.Authenticate(ctx, result.Token)
+	session, err := service.Authenticate(ctx, result.Token.Reveal())
 	if err != nil {
 		return fmt.Errorf("authenticate before logout: %w", err)
 	}

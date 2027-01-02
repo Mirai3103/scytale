@@ -47,7 +47,7 @@ export type BootstrapInput = {
   password: string;
 };
 
-export type Account = {
+export type TestUser = {
   name: string;
   email: string;
   password: string;
@@ -100,12 +100,12 @@ async function runBootstrap(
 export async function signIn(
   page: Page,
   baseURL: string,
-  account: Account,
+  user: TestUser,
   credentials?: { email?: string; password?: string },
 ): Promise<void> {
   await page.goto(`${baseURL}/login`);
-  await page.getByLabel("Email").fill(credentials?.email ?? account.email);
-  await page.getByLabel("Password").fill(credentials?.password ?? account.password);
+  await page.getByLabel("Email").fill(credentials?.email ?? user.email);
+  await page.getByLabel("Password").fill(credentials?.password ?? user.password);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
 }
@@ -266,7 +266,7 @@ type Fixtures = {
   markers: LeakMarkers;
   leakCollector: LeakCollector;
   api: ApiClient;
-  account: Account;
+  user: TestUser;
   qualityGuard: undefined;
 };
 
@@ -307,19 +307,19 @@ export const test = base.extend<Fixtures>({
   // A bootstrapped User for tests that need a signed-in browser. The password
   // is the test's password marker, which must never appear in logs, bodies or
   // audit rows.
-  account: async ({ scytaleServer, markers }, use) => {
-    const account: Account = {
+  user: async ({ scytaleServer, markers }, use) => {
+    const user: TestUser = {
       name: "Ada Lovelace",
       email: "ada@example.com",
       password: markers.password,
     };
     await scytaleServer.bootstrap({
-      name: account.name,
-      email: account.email,
+      name: user.name,
+      email: user.email,
       organization: "Acme Corp",
-      password: account.password,
+      password: user.password,
     });
-    await use(account);
+    await use(user);
   },
 
   api: async ({ playwright, scytaleServer, markers, leakCollector }, use) => {

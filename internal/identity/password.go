@@ -216,9 +216,12 @@ func verifyPassword(encoded, password string) (ok bool, rehash bool, err error) 
 }
 
 // passwordHashNeedsRehash reports whether the stored hash uses parameters below
-// the current ones. Only increased parameters trigger a rehash on login.
+// the current ones or a shorter salt or key than the current parameters
+// produce. Only increased parameters trigger a rehash on login.
 func passwordHashNeedsRehash(stored storedPasswordHash) bool {
 	return stored.memory < argon2MemoryKiB ||
 		stored.time < argon2Time ||
-		stored.threads < argon2Threads
+		stored.threads < argon2Threads ||
+		len(stored.salt) < argon2SaltLen ||
+		len(stored.key) < argon2KeyLen
 }

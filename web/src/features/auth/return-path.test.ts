@@ -21,7 +21,9 @@ describe("safeReturnPath", () => {
     " /orgs/1",
     "/orgs/1\r\nLocation: https://evil.example",
     "/login",
+    "/login/",
     "/login?redirect=/orgs/1",
+    "/login/?redirect=/orgs/1",
   ])("refuses %s", (path) => {
     expect(safeReturnPath(path)).toBe("/");
   });

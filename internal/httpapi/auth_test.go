@@ -42,23 +42,22 @@ func (c *authClock) Now() time.Time {
 }
 
 type authFixture struct {
-	api          *httpapi.API
-	pool         *pgxpool.Pool
-	clock        *authClock
-	markers      testleak.Markers
-	password     string
-	userID       string
-	cookieName   string
-	cookieSecure bool
-	logs         *bytes.Buffer
+	api        *httpapi.API
+	pool       *pgxpool.Pool
+	clock      *authClock
+	markers    testleak.Markers
+	password   string
+	userID     string
+	cookieName string
+	logs       *bytes.Buffer
 }
 
 func newAuthFixture(t *testing.T) *authFixture {
 	t.Helper()
-	return newAuthFixtureWith(t, true, nil)
+	return newAuthFixtureWith(t, false, "https://scytale.example.com", nil)
 }
 
-func newAuthFixtureWith(t *testing.T, cookieSecure bool, trustedOrigins []string) *authFixture {
+func newAuthFixtureWith(t *testing.T, cookieInsecure bool, publicURLRaw string, trustedOrigins []string) *authFixture {
 	t.Helper()
 	ctx := context.Background()
 	pool, err := postgres.Open(ctx, testdb.URL(t))
@@ -89,7 +88,7 @@ func newAuthFixtureWith(t *testing.T, cookieSecure bool, trustedOrigins []string
 	if err != nil {
 		t.Fatalf("Bootstrap() error = %v", err)
 	}
-	publicURL, err := url.Parse("https://scytale.example.com")
+	publicURL, err := url.Parse(publicURLRaw)
 	if err != nil {
 		t.Fatalf("parse public URL: %v", err)
 	}
@@ -99,25 +98,24 @@ func newAuthFixtureWith(t *testing.T, cookieSecure bool, trustedOrigins []string
 		Logger:                 logger,
 		Instance:               service,
 		Sessions:               service,
-		CookieSecure:           cookieSecure,
+		CookieInsecure:         cookieInsecure,
 		PublicURL:              publicURL,
 		TrustedOrigins:         trustedOrigins,
 		BootstrapTokenRequired: true,
 	})
-	cookieName := "scytale_session"
-	if cookieSecure {
-		cookieName = "__Host-scytale_session"
+	cookieName := "__Host-scytale_session"
+	if cookieInsecure {
+		cookieName = "scytale_session"
 	}
 	return &authFixture{
-		api:          api,
-		pool:         pool,
-		clock:        clock,
-		markers:      markers,
-		password:     markers.Password,
-		userID:       bootstrapped.UserID,
-		cookieName:   cookieName,
-		cookieSecure: cookieSecure,
-		logs:         &logs,
+		api:        api,
+		pool:       pool,
+		clock:      clock,
+		markers:    markers,
+		password:   markers.Password,
+		userID:     bootstrapped.UserID,
+		cookieName: cookieName,
+		logs:       &logs,
 	}
 }
 
@@ -258,8 +256,8 @@ func TestLoginSetsAnHttpOnlySameSiteLaxCookieAndNeverReturnsTheTokenInJSON(t *te
 	f.scanLeaks(t, rec)
 }
 
-func TestLoginUsesThePlainCookieNameWhenCookieSecureIsFalse(t *testing.T) {
-	f := newAuthFixtureWith(t, false, nil)
+func TestLoginUsesThePlainCookieNameWhenCookieInsecureIsTrue(t *testing.T) {
+	f := newAuthFixtureWith(t, true, "https://scytale.example.com", nil)
 	rec := f.request(http.MethodPost, "/api/v1/auth/login",
 		loginJSON(t, "ada@example.com", f.password), nil)
 	if rec.Code != http.StatusOK {
@@ -400,7 +398,7 @@ func TestUsersMeAndLogoutRequireTheSessionCookie(t *testing.T) {
 }
 
 func TestCrossOriginProtectionCoversUnsafeMethodsIncludingLogin(t *testing.T) {
-	f := newAuthFixtureWith(t, true, []string{"http://localhost:5173"})
+	f := newAuthFixtureWith(t, false, "https://scytale.example.com", []string{"http://localhost:5173"})
 	body := loginJSON(t, "ada@example.com", f.password)
 
 	t.Run("evil origin cannot log in", func(t *testing.T) {
@@ -507,5 +505,98 @@ func TestProtectedOperationsRejectCallersWithoutCredentials(t *testing.T) {
 	}
 	if protected < 2 {
 		t.Errorf("protected operations = %d, want at least logout and users/me", protected)
+	}
+}
+
+func TestHEADResolvesGETOperationsWithoutBypassingAuthentication(t *testing.T) {
+	f := newAuthFixture(t)
+	rec := f.request(http.MethodHead, "/api/v1/users/me", "", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated HEAD /api/v1/users/me status = %d, want 401 (HEAD bypassed auth)", rec.Code)
+	}
+	decodeProblemDocument(t, rec, httpapi.CodeUnauthenticated)
+
+	cookie := f.loginCookie(t)
+	rec = f.request(http.MethodHead, "/api/v1/users/me", "", map[string]string{"Cookie": cookie})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated HEAD /api/v1/users/me status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+
+	server := httptest.NewServer(f.api)
+	t.Cleanup(server.Close)
+	client := server.Client()
+	request := func(method string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+"/api/v1/users/me", nil)
+		if err != nil {
+			t.Fatalf("new %s request: %v", method, err)
+		}
+		req.Header.Set("Cookie", cookie)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s /api/v1/users/me: %v", method, err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+	getResp := request(http.MethodGet)
+	getBody, _ := io.ReadAll(getResp.Body)
+	if getResp.StatusCode != http.StatusOK || len(getBody) == 0 {
+		t.Fatalf("GET /api/v1/users/me = %d %q, want 200 with a body", getResp.StatusCode, getBody)
+	}
+	headResp := request(http.MethodHead)
+	headBody, _ := io.ReadAll(headResp.Body)
+	if headResp.StatusCode != getResp.StatusCode {
+		t.Errorf("HEAD status = %d, want GET status %d", headResp.StatusCode, getResp.StatusCode)
+	}
+	if len(headBody) != 0 {
+		t.Errorf("HEAD body = %q, want no body", headBody)
+	}
+	if headResp.Header.Get("Content-Type") != getResp.Header.Get("Content-Type") {
+		t.Errorf("HEAD Content-Type = %q, want GET Content-Type %q", headResp.Header.Get("Content-Type"), getResp.Header.Get("Content-Type"))
+	}
+
+	// Public GET operations still answer HEAD without credentials.
+	publicReq, err := http.NewRequest(http.MethodHead, server.URL+"/livez", nil)
+	if err != nil {
+		t.Fatalf("new HEAD /livez request: %v", err)
+	}
+	publicResp, err := client.Do(publicReq)
+	if err != nil {
+		t.Fatalf("HEAD /livez: %v", err)
+	}
+	defer func() { _ = publicResp.Body.Close() }()
+	if publicResp.StatusCode != http.StatusOK {
+		t.Errorf("public HEAD /livez status = %d, want 200", publicResp.StatusCode)
+	}
+}
+
+func TestTrustedOriginsAreCanonicalizedAndDefaultPortsDropped(t *testing.T) {
+	f := newAuthFixtureWith(t, false,
+		"https://Scytale.Example.Com:443",
+		[]string{"HTTP://Localhost:5173", "http://LOCALHOST:80", "https://[2001:DB8::1]:443"},
+	)
+	body := loginJSON(t, "ada@example.com", f.password)
+	for _, tc := range []struct {
+		name   string
+		origin string
+		want   int
+	}{
+		{name: "public URL uppercase host and explicit default port", origin: "https://scytale.example.com", want: http.StatusOK},
+		{name: "trusted origin uppercase scheme and non-default port", origin: "http://localhost:5173", want: http.StatusOK},
+		{name: "trusted origin explicit default port", origin: "http://localhost", want: http.StatusOK},
+		{name: "trusted IPv6 origin explicit default port", origin: "https://[2001:db8::1]", want: http.StatusOK},
+		{name: "untrusted non-default port", origin: "http://localhost:5174", want: http.StatusForbidden},
+		{name: "untrusted different IPv6 port", origin: "https://[2001:db8::1]:8443", want: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := f.request(http.MethodPost, "/api/v1/auth/login", body, map[string]string{
+				"Origin":         tc.origin,
+				"Sec-Fetch-Site": "cross-site",
+			})
+			if rec.Code != tc.want {
+				t.Errorf("Origin %s status = %d, want %d (%s)", tc.origin, rec.Code, tc.want, rec.Body.String())
+			}
+		})
 	}
 }
