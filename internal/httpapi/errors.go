@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Mirai3103/scytale/internal/identity"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/danielgtaylor/huma/v2"
 )
 
@@ -395,6 +396,18 @@ var domainErrorMappings = []domainErrorMapping{
 		status: http.StatusUnauthorized,
 		code:   CodeUnauthenticated,
 		detail: "Authentication is required.",
+	},
+	{
+		target: tenancy.ErrOrganizationNotFound,
+		status: http.StatusNotFound,
+		code:   CodeNotFound,
+		detail: "The Organization was not found.",
+	},
+	{
+		target: tenancy.ErrInvalidOrganizationID,
+		status: http.StatusBadRequest,
+		code:   CodeBadRequest,
+		detail: "The Organization ID is malformed.",
 	},
 }
 

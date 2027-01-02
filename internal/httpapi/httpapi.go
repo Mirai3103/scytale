@@ -104,6 +104,10 @@ type Options struct {
 	// required.
 	Sessions Sessions
 
+	// Organizations answers the Organization reads for the signed-in User.
+	// It is required.
+	Organizations Organizations
+
 	// CookieInsecure opts out of the Secure attribute and the __Host- cookie
 	// prefix: scytale_session is used when true. The zero value is secure
 	// (__Host-scytale_session with Secure), so forgetting this option fails
@@ -143,6 +147,9 @@ func New(opts Options) *API {
 	if opts.Sessions == nil {
 		panic("httpapi: Options.Sessions is required")
 	}
+	if opts.Organizations == nil {
+		panic("httpapi: Options.Organizations is required")
+	}
 	if opts.Health == nil {
 		opts.Health = NewHealth(nil)
 	}
@@ -178,6 +185,7 @@ func New(opts Options) *API {
 	registerHealth(api, opts.Health)
 	registerInstanceStatus(api, opts.Instance, opts.BootstrapTokenRequired)
 	registerAuth(api)
+	registerOrganizations(api, opts.Organizations)
 
 	routes := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// ServeMux redirects non-canonical paths with an HTML page that repeats
@@ -250,21 +258,61 @@ func (a *API) withCrossOriginProtection(next http.Handler) http.Handler {
 // operationFor returns the registered operation matching method and path.
 // HTTP HEAD reaches the ServeMux through the GET pattern, so a HEAD request
 // without an explicit HEAD operation resolves the GET operation and gets its
-// authentication mode.
+// authentication mode. When a literal route and a parameterized route both
+// match, the literal route wins like net/http ServeMux precedence, independent
+// of registration order.
 func (a *API) operationFor(method, requestPath string) (OperationInfo, bool) {
-	for _, info := range a.operations {
-		if info.Method == method && pathMatches(info.Path, requestPath) {
-			return info, true
-		}
+	if info, ok := a.bestOperation(func(info OperationInfo) bool {
+		return info.Method == method
+	}, requestPath); ok {
+		return info, true
 	}
 	if method == http.MethodHead {
-		for _, info := range a.operations {
-			if info.Method == http.MethodGet && pathMatches(info.Path, requestPath) {
-				return info, true
-			}
-		}
+		return a.bestOperation(func(info OperationInfo) bool {
+			return info.Method == http.MethodGet
+		}, requestPath)
 	}
 	return OperationInfo{}, false
+}
+
+// bestOperation returns the most specific registered operation matching
+// requestPath and the predicate. A literal path segment beats a parameterized
+// one at the first differing segment.
+func (a *API) bestOperation(match func(OperationInfo) bool, requestPath string) (OperationInfo, bool) {
+	var best OperationInfo
+	var bestScore []bool
+	found := false
+	for _, info := range a.operations {
+		if !match(info) || !pathMatches(info.Path, requestPath) {
+			continue
+		}
+		score := pathSpecificity(info.Path)
+		if !found || moreSpecificPath(score, bestScore) {
+			best, bestScore, found = info, score, true
+		}
+	}
+	return best, found
+}
+
+// pathSpecificity marks each path segment: true for a literal segment, false
+// for a parameterized one.
+func pathSpecificity(pattern string) []bool {
+	segments := strings.Split(strings.TrimPrefix(pattern, "/"), "/")
+	score := make([]bool, len(segments))
+	for i, segment := range segments {
+		score[i] = !strings.HasPrefix(segment, "{") || !strings.HasSuffix(segment, "}")
+	}
+	return score
+}
+
+// moreSpecificPath reports whether a beats b at the first differing segment.
+func moreSpecificPath(a, b []bool) bool {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] != b[i] {
+			return a[i]
+		}
+	}
+	return false
 }
 
 // withAuthentication authenticates operations that are not public before
@@ -408,21 +456,13 @@ func isCanonicalPath(requestPath string) bool {
 
 // routeLabel returns the matched route pattern, or "unmatched". Logs use this
 // instead of the raw request path so a marker in a URL path cannot reach logs.
+// It follows the same method and specificity resolution as the request router.
 func (a *API) routeLabel(method, requestPath string) string {
-	var matched string
-	for _, info := range a.operations {
-		if !pathMatches(info.Path, requestPath) {
-			continue
-		}
-		if info.Method == method {
-			return info.Path
-		}
-		if matched == "" {
-			matched = info.Path
-		}
+	if info, ok := a.operationFor(method, requestPath); ok {
+		return info.Path
 	}
-	if matched != "" {
-		return matched
+	if info, ok := a.bestOperation(func(OperationInfo) bool { return true }, requestPath); ok {
+		return info.Path
 	}
 	return "unmatched"
 }

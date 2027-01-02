@@ -21,7 +21,7 @@ func TestHandlerPanicReturnsGenericProblemAndLogsWithoutPanicValue(t *testing.T)
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
 	var logs bytes.Buffer
-	api := httpapi.New(httpapi.Options{
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 		Sessions: staticSessions{},
 		Logger:   logging.New(&logs, slog.LevelInfo),
 		Instance: staticInstanceState{},

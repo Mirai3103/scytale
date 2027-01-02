@@ -1,22 +1,23 @@
-import { expect, signIn, test } from "./fixtures";
+import { expect, signIn, signOut, test } from "./fixtures";
 import { expectAccessible } from "./quality";
 
 const immutableCache = "public, max-age=31536000, immutable";
 const deepLink = "/orgs/0192f3a4-5b6c-7d8e-9f00-112233445566/projects";
+const allowedStorageKeys = ["scytale.theme", "scytale.sidebar", "scytale.lastOrganizationId"];
 
-test("serves the SPA from the server origin and shows the Instance status after signing in", async ({
+test("serves the SPA from the server origin and lands a signed-in User on their Organization's Projects page", async ({
   page,
   scytaleServer,
   user,
 }) => {
   const thirdParty: string[] = [];
-  const statusRequests: string[] = [];
+  const organizationListRequests: string[] = [];
   page.on("request", (request) => {
     if (!request.url().startsWith(scytaleServer.baseURL)) {
       thirdParty.push(request.url());
     }
-    if (request.url().endsWith("/api/v1/instance/status")) {
-      statusRequests.push(request.url());
+    if (request.url().endsWith("/api/v1/organizations")) {
+      organizationListRequests.push(request.url());
     }
   });
 
@@ -32,14 +33,15 @@ test("serves the SPA from the server origin and shows the Instance status after 
   expect(csp).not.toContain("unsafe-eval");
 
   await signIn(page, scytaleServer.baseURL, user);
-  await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toBeVisible();
-  await expect(page.getByText("This Instance is set up and ready to use.")).toBeVisible();
-  await expect(page.getByText("Initialized").locator("..")).toContainText("Yes");
-  await expect(page.getByText("Bootstrap token required for setup").locator("..")).toContainText(
-    "Yes",
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+  await expect(page.getByText("No projects yet")).toBeVisible();
+  await expect(page.getByRole("button", { name: /create/i })).toHaveCount(0);
+  expect(new URL(page.url()).pathname).toMatch(/^\/orgs\/[0-9a-f-]+\/projects$/);
+  await expect(page.getByRole("button", { name: /Organization switcher/i })).toContainText(
+    "Acme Corp",
   );
-  // The page read the status through the generated client on the same origin.
-  expect(statusRequests.length).toBeGreaterThanOrEqual(1);
+  // The page read the Organization list through the generated client on the same origin.
+  expect(organizationListRequests.length).toBeGreaterThanOrEqual(1);
   expect(thirdParty).toEqual([]);
   await expectAccessible(page);
 });
@@ -145,18 +147,10 @@ test("signs in from a deep link, returns to it, and signs out", async ({
     session: Object.keys(window.sessionStorage),
   }));
   expect(stored.session).toEqual([]);
-  expect(
-    stored.local.every(
-      (key) =>
-        key === "scytale.theme" ||
-        key === "scytale.sidebar" ||
-        key === "scytale.lastOrganizationId",
-    ),
-  ).toBe(true);
+  expect(stored.local.every((key) => allowedStorageKeys.includes(key))).toBe(true);
   await expectAccessible(page);
 
-  await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(page.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
+  await signOut(page);
   expect(new URL(page.url()).pathname).toBe("/login");
 
   // The session ended on the server: the deep link now requires sign-in again.
@@ -208,7 +202,7 @@ test("wrong credentials stay on the login form and server field errors land on t
   // the previous error toast already has the same text.
   await expect(page.getByRole("button", { name: "Sign in" })).toBeEnabled();
   expect(new URL(page.url()).pathname).toBe("/login");
-  await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /User menu/i })).toHaveCount(0);
   await expectAccessible(page);
 });
 
@@ -223,10 +217,11 @@ test("refuses an external return address after signing in", async ({
   await page.getByLabel("Email").fill(user.email);
   await page.getByLabel("Password").fill(user.password);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /User menu/i })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
   const landed = new URL(page.url());
   expect(landed.origin).toBe(scytaleServer.baseURL);
-  expect(landed.pathname).toBe("/");
+  expect(landed.pathname).toMatch(/^\/orgs\/[0-9a-f-]+\/projects$/);
 });
 
 test("signing out in one tab signs out another tab", async ({
@@ -236,14 +231,13 @@ test("signing out in one tab signs out another tab", async ({
   user,
 }) => {
   await signIn(page, scytaleServer.baseURL, user);
-  await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
 
   const other = await context.newPage();
   await other.goto(`${scytaleServer.baseURL}/`);
-  await expect(other.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(other.getByRole("button", { name: /User menu/i })).toBeVisible();
 
-  await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(page.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
+  await signOut(page);
   await expect(other.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
   expect(new URL(other.url()).pathname).toBe("/login");
   await other.close();
@@ -269,7 +263,7 @@ test("a failed page load shows an in-content panel with Retry and keeps the layo
   user,
 }) => {
   let fail = true;
-  await page.route("**/api/v1/instance/status", async (route) => {
+  await page.route("**/api/v1/organizations", async (route) => {
     if (fail) {
       await route.fulfill({
         status: 500,
@@ -291,20 +285,19 @@ test("a failed page load shows an in-content panel with Retry and keeps the layo
 
   await signIn(page, scytaleServer.baseURL, user);
   await expect(
-    page.getByRole("heading", { name: "Could not load the Instance status" }),
+    page.getByRole("heading", { name: "Could not load your Organizations" }),
   ).toBeVisible();
   await expect(page.getByText("e2e-request-1")).toBeVisible();
-  // The error panel lives inside the signed-in shell: header and theme control stay.
-  await expect(page.getByRole("heading", { name: "Scytale", level: 1 })).toHaveCount(0);
-  await expect(page.getByRole("banner")).toBeVisible();
-  await expect(page.getByRole("group", { name: "Theme" })).toBeVisible();
+  // The error panel lives inside the signed-in shell: sidebar and User menu stay.
+  await expect(page.getByRole("complementary")).toBeVisible();
+  await expect(page.getByRole("button", { name: /User menu/i })).toBeVisible();
   await expectAccessible(page);
 
   fail = false;
   await page.getByRole("button", { name: "Retry" }).click();
-  await expect(page.getByText("This Instance is set up and ready to use.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
   await expect(
-    page.getByRole("heading", { name: "Could not load the Instance status" }),
+    page.getByRole("heading", { name: "Could not load your Organizations" }),
   ).toHaveCount(0);
   await expectAccessible(page);
 });
@@ -321,11 +314,11 @@ test("a failed chunk load offers Reload and never reloads by itself", async ({
     }
   });
 
-  // Fail the lazily loaded page chunk once; a self-reload would then silently
-  // succeed, which is exactly what must not happen.
+  // Fail the lazily loaded Projects page chunk once; a self-reload would then
+  // silently succeed, which is exactly what must not happen.
   let chunkAttempts = 0;
   await page.route("**/assets/*.js", async (route) => {
-    if (!route.request().url().includes("instance-status-page")) {
+    if (!route.request().url().includes("projects-page")) {
       await route.continue();
       return;
     }
@@ -346,9 +339,8 @@ test("a failed chunk load offers Reload and never reloads by itself", async ({
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
   expect(chunkAttempts).toBe(1);
-  // The signed-in header stays visible inside the layout.
-  await expect(page.getByRole("banner")).toBeVisible();
-  await expect(page.getByRole("group", { name: "Theme" })).toBeVisible();
+  // The signed-in shell stays visible around the error.
+  await expect(page.getByRole("button", { name: /User menu/i })).toBeVisible();
   await expectAccessible(page);
 
   // Exactly one document request from goto until the click: no self-reload.
@@ -361,9 +353,134 @@ test("a failed chunk load offers Reload and never reloads by itself", async ({
     page.waitForRequest((request) => request.resourceType() === "document"),
     page.getByRole("button", { name: "Reload" }).click(),
   ]);
-  await expect(page.getByText("This Instance is set up and ready to use.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
   expect(documentRequests).toBe(2);
   expect(chunkAttempts).toBe(2);
+});
+
+test("opens the last-used Organization, switches Organizations, and remembers the choice", async ({
+  page,
+  scytaleServer,
+  user,
+}) => {
+  const zeta = await scytaleServer.createOrganization({
+    userEmail: user.email,
+    name: "Zeta Labs",
+    slug: "zeta-labs",
+  });
+  await signIn(page, scytaleServer.baseURL, user);
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+
+  const firstMatch = /^\/orgs\/([^/]+)\/projects$/.exec(new URL(page.url()).pathname);
+  const acmeId = firstMatch?.[1] ?? "";
+  expect(acmeId).not.toBe("");
+  expect(acmeId).not.toBe(zeta.id);
+  expect(await page.evaluate(() => window.localStorage.getItem("scytale.lastOrganizationId"))).toBe(
+    acmeId,
+  );
+  await expect(page.getByRole("button", { name: /Organization switcher/i })).toContainText(
+    "Acme Corp",
+  );
+
+  const switcher = page.getByRole("button", { name: /Organization switcher/i });
+  await switcher.focus();
+  await page.keyboard.press("Enter");
+  const menu = page.getByRole("menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole("menuitemradio", { name: /Acme Corp/ })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  const zetaOption = menu.getByRole("menuitemradio", { name: /Zeta Labs/ });
+  await zetaOption.focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(`${scytaleServer.baseURL}/orgs/${zeta.id}/projects`);
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Organization switcher/i })).toContainText(
+    "Zeta Labs",
+  );
+  expect(await page.evaluate(() => window.localStorage.getItem("scytale.lastOrganizationId"))).toBe(
+    zeta.id,
+  );
+
+  // `/` opens the last-used Organization.
+  await page.goto(`${scytaleServer.baseURL}/`);
+  await expect(page).toHaveURL(`${scytaleServer.baseURL}/orgs/${zeta.id}/projects`);
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+
+  const storedKeys = await page.evaluate(() => Object.keys(window.localStorage));
+  expect(storedKeys.every((key) => allowedStorageKeys.includes(key))).toBe(true);
+  await expectAccessible(page);
+});
+
+test("shows the no access yet page for a User with no Organization", async ({
+  page,
+  scytaleServer,
+  user,
+}) => {
+  await scytaleServer.removeMemberships(user.email);
+  await signIn(page, scytaleServer.baseURL, user);
+  await expect(page.getByRole("heading", { name: "No access yet", level: 1 })).toBeVisible();
+  expect(new URL(page.url()).pathname).toBe("/");
+  await expect(page.getByRole("button", { name: /Organization switcher/i })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /User menu/i })).toBeVisible();
+  await expectAccessible(page);
+});
+
+test("works on a phone viewport with a keyboard and touch navigation drawer", async ({
+  page,
+  scytaleServer,
+  user,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await signIn(page, scytaleServer.baseURL, user);
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+  await expect(page.getByRole("complementary")).toBeHidden();
+  const noOverflow = () =>
+    page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+  expect(await noOverflow()).toBe(true);
+
+  const openButton = page.getByRole("button", { name: "Open navigation" });
+  await expect(openButton).toBeVisible();
+  const openBox = await openButton.boundingBox();
+  expect(openBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+
+  // Keyboard opens the drawer; Escape closes it and returns focus to the trigger.
+  await openButton.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Navigation" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: /Organization switcher/i })).toContainText(
+    "Acme Corp",
+  );
+  await expectAccessible(page);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(openButton).toBeFocused();
+
+  // Touch opens the drawer; the Projects link is large enough and navigates.
+  await openButton.click();
+  await expect(dialog).toBeVisible();
+  const projectsLink = dialog.getByRole("link", { name: "Projects" });
+  await expect
+    .poll(async () => (await projectsLink.boundingBox())?.height ?? 0)
+    .toBeGreaterThanOrEqual(44);
+  await projectsLink.click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Projects", level: 1 })).toBeVisible();
+  expect(new URL(page.url()).pathname).toMatch(/^\/orgs\/[0-9a-f-]+\/projects$/);
+  expect(await noOverflow()).toBe(true);
+
+  // The User menu in the drawer holds theme and sign out.
+  await openButton.click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: /User menu/i }).click();
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(page.getByRole("group", { name: "Theme" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
 });
 
 test("leak markers never reach logs, error bodies, headers or the page", async ({

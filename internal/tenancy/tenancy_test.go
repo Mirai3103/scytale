@@ -300,6 +300,149 @@ func TestOrganizationsSchemaRejectsInvalidNames(t *testing.T) {
 	}
 }
 
+func createOrganizationNamed(t *testing.T, ctx context.Context, pool *pgxpool.Pool, service *tenancy.Service, name string) tenancy.Organization {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	org, err := service.CreateOrganization(ctx, tx, tenancy.CreateOrganizationInput{
+		Name:  name,
+		Actor: audit.Actor{Kind: audit.ActorServerOperator},
+	})
+	if err != nil {
+		t.Fatalf("CreateOrganization(%q) error = %v", name, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit organization: %v", err)
+	}
+	return org
+}
+
+func addMembership(t *testing.T, ctx context.Context, pool *pgxpool.Pool, service *tenancy.Service, orgID, userID string, roles ...string) string {
+	t.Helper()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	membershipID, err := service.CreateMembership(ctx, tx, tenancy.CreateMembershipInput{
+		OrganizationID: orgID,
+		UserID:         userID,
+		RoleSlugs:      roles,
+	})
+	if err != nil {
+		t.Fatalf("CreateMembership() error = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit membership: %v", err)
+	}
+	return membershipID
+}
+
+func insertUserWithEmail(t *testing.T, ctx context.Context, pool *pgxpool.Pool, email string) string {
+	t.Helper()
+	id, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("NewV7: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (id, email, name, password_hash, is_instance_admin)
+		VALUES ($1, $2, 'Test User', '$argon2id$v=19$m=65536,t=2,p=1$c2FsdA$aGFzaA', false)`, id.String(), email); err != nil {
+		t.Fatalf("insert test user: %v", err)
+	}
+	return id.String()
+}
+
+func TestListUserOrganizationsReturnsOnlyCallerMembershipsInSlugOrder(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	service, _ := newService(pool)
+	zeta := createOrganizationNamed(t, ctx, pool, service, "Zeta Labs")
+	acme := createOrganizationNamed(t, ctx, pool, service, "Acme Corp")
+	beta := createOrganizationNamed(t, ctx, pool, service, "Beta Works")
+	ada := insertUserWithEmail(t, ctx, pool, "ada@example.com")
+	grace := insertUserWithEmail(t, ctx, pool, "grace@example.com")
+	addMembership(t, ctx, pool, service, zeta.ID, ada, tenancy.RoleMember)
+	addMembership(t, ctx, pool, service, acme.ID, ada, tenancy.RoleAdmin)
+	addMembership(t, ctx, pool, service, beta.ID, grace, tenancy.RoleAdmin)
+
+	before := len(testaudit.Rows(t, pool))
+	orgs, err := service.ListUserOrganizations(ctx, ada)
+	if err != nil {
+		t.Fatalf("ListUserOrganizations() error = %v", err)
+	}
+	if len(orgs) != 2 {
+		t.Fatalf("ListUserOrganizations() = %+v, want 2 Organizations", orgs)
+	}
+	want := []tenancy.Organization{acme, zeta}
+	for i, organization := range orgs {
+		if organization != want[i] {
+			t.Errorf("organizations[%d] = %+v, want %+v (ordered by slug)", i, organization, want[i])
+		}
+	}
+	if after := len(testaudit.Rows(t, pool)); after != before {
+		t.Errorf("audit rows = %d after reads, want unchanged %d", after, before)
+	}
+
+	none, err := service.ListUserOrganizations(ctx, uuid.NewString())
+	if err != nil {
+		t.Fatalf("ListUserOrganizations(unknown user) error = %v", err)
+	}
+	if len(none) != 0 {
+		t.Errorf("ListUserOrganizations(unknown user) = %+v, want empty", none)
+	}
+}
+
+func TestGetUserOrganizationHidesForeignAndMissingOrganizations(t *testing.T) {
+	ctx := context.Background()
+	pool := openPool(t)
+	service, _ := newService(pool)
+	own := createOrganizationNamed(t, ctx, pool, service, "Acme Corp")
+	foreign := createOrganizationNamed(t, ctx, pool, service, "Foreign Corp")
+	ada := insertUserWithEmail(t, ctx, pool, "ada@example.com")
+	grace := insertUserWithEmail(t, ctx, pool, "grace@example.com")
+	addMembership(t, ctx, pool, service, own.ID, ada, tenancy.RoleAdmin)
+	addMembership(t, ctx, pool, service, foreign.ID, grace, tenancy.RoleAdmin)
+
+	before := len(testaudit.Rows(t, pool))
+	got, err := service.GetUserOrganization(ctx, ada, own.ID)
+	if err != nil {
+		t.Fatalf("GetUserOrganization(own) error = %v", err)
+	}
+	if got != own {
+		t.Errorf("GetUserOrganization(own) = %+v, want %+v", got, own)
+	}
+
+	missingID := uuid.NewString()
+	foreignOrg, foreignErr := service.GetUserOrganization(ctx, ada, foreign.ID)
+	missingOrg, missingErr := service.GetUserOrganization(ctx, ada, missingID)
+	if !errors.Is(foreignErr, tenancy.ErrOrganizationNotFound) {
+		t.Errorf("GetUserOrganization(foreign) error = %v, want ErrOrganizationNotFound", foreignErr)
+	}
+	if !errors.Is(missingErr, tenancy.ErrOrganizationNotFound) {
+		t.Errorf("GetUserOrganization(missing) error = %v, want ErrOrganizationNotFound", missingErr)
+	}
+	if foreignErr.Error() != missingErr.Error() {
+		t.Errorf("foreign error = %q, missing error = %q, want the same message", foreignErr.Error(), missingErr.Error())
+	}
+	if foreignOrg != (tenancy.Organization{}) || missingOrg != (tenancy.Organization{}) {
+		t.Errorf("not-found results = %+v / %+v, want zero values", foreignOrg, missingOrg)
+	}
+	if strings.Contains(foreignErr.Error(), foreign.ID) || strings.Contains(foreignErr.Error(), foreign.Name) {
+		t.Errorf("not-found error %q echoes the target Organization", foreignErr.Error())
+	}
+	if _, err := service.GetUserOrganization(ctx, ada, "not-a-uuid"); !errors.Is(err, tenancy.ErrInvalidOrganizationID) {
+		t.Errorf("GetUserOrganization(malformed) error = %v, want ErrInvalidOrganizationID", err)
+	} else if strings.Contains(err.Error(), "not-a-uuid") {
+		t.Errorf("malformed ID error %q echoes the submitted value", err.Error())
+	}
+	if after := len(testaudit.Rows(t, pool)); after != before {
+		t.Errorf("audit rows = %d after reads, want unchanged %d", after, before)
+	}
+}
+
 func createTestOrganization(t *testing.T, ctx context.Context, pool *pgxpool.Pool, service *tenancy.Service) tenancy.Organization {
 	t.Helper()
 	tx, err := pool.Begin(ctx)

@@ -15,6 +15,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/logging"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/Mirai3103/scytale/internal/testleak"
 )
 
@@ -50,6 +51,18 @@ func (staticSessions) Authenticate(_ context.Context, token string) (identity.Se
 
 func (s staticInstanceState) Initialized(context.Context) (bool, error) {
 	return s.initialized, s.err
+}
+
+// staticOrganizations is the Organization read stub for HTTP tests that do not
+// exercise the Organization API.
+type staticOrganizations struct{}
+
+func (staticOrganizations) ListUserOrganizations(context.Context, string) ([]tenancy.Organization, error) {
+	return []tenancy.Organization{}, nil
+}
+
+func (staticOrganizations) GetUserOrganization(context.Context, string, string) (tenancy.Organization, error) {
+	return tenancy.Organization{}, tenancy.ErrOrganizationNotFound
 }
 
 func discardLogger() *slog.Logger {
@@ -112,7 +125,7 @@ func TestReadyzLogsFailureCauseButResponseBodyStaysEmpty(t *testing.T) {
 		return errors.New("database unavailable: backend detail")
 	})
 	health.MarkReady()
-	api := httpapi.New(httpapi.Options{
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 		Sessions: staticSessions{},
 		Logger:   logging.New(&buf, slog.LevelWarn),
 		Health:   health,
@@ -226,7 +239,7 @@ func TestInstanceStatusReturnsOnlyInitializedAndBootstrapTokenRequired(t *testin
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			api := httpapi.New(httpapi.Options{
+			api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 				Sessions:               staticSessions{},
 				Logger:                 discardLogger(),
 				Instance:               staticInstanceState{initialized: tc.initialized},
@@ -265,7 +278,7 @@ func TestInstanceStatusReturnsOnlyInitializedAndBootstrapTokenRequired(t *testin
 }
 
 func TestInstanceStatusMapsTypedDomainErrorTo503(t *testing.T) {
-	api := httpapi.New(httpapi.Options{
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 		Sessions: staticSessions{},
 		Logger:   discardLogger(),
 		Instance: staticInstanceState{err: identity.ErrInstanceStateMissing},
@@ -293,7 +306,7 @@ func TestInstanceStatusMapsTypedDomainErrorTo503(t *testing.T) {
 
 func TestUnmappedOperationErrorIsLoggedButNotReturned(t *testing.T) {
 	var logs bytes.Buffer
-	api := httpapi.New(httpapi.Options{
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 		Sessions: staticSessions{},
 		Logger:   logging.New(&logs, slog.LevelError),
 		Instance: staticInstanceState{err: errors.New("database exploded: secret backend detail")},

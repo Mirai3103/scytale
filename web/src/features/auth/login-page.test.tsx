@@ -9,7 +9,7 @@ import { createQueryClient } from "@/app";
 import { Toaster } from "@/components/toaster";
 import { clearToasts } from "@/lib/toast";
 import { createAppRouter } from "@/router";
-import { currentUser, problem } from "@/test/fixtures";
+import { currentUser, DEFAULT_ORGANIZATION_ID, problem } from "@/test/fixtures";
 import { server, signedOutResponse } from "@/test/server";
 
 configureApiClient();
@@ -165,7 +165,7 @@ describe("LoginPage", () => {
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/");
     });
-    expect(await screen.findByRole("heading", { name: "Scytale", level: 1 })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Projects", level: 1 })).toBeInTheDocument();
   });
 
   it("replaces repeated failure toasts and clears them after signing in", async () => {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/Mirai3103/scytale/internal/redact"
+	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/danielgtaylor/huma/v2"
 )
 
@@ -35,6 +36,15 @@ const (
 	secureSessionCookieName = "__Host-scytale_session"
 	plainSessionCookieName  = "scytale_session"
 )
+
+// Organizations is the Organization read surface the HTTP API needs from
+// tenancy. ListUserOrganizations returns only Organizations where the User
+// holds a Membership; GetUserOrganization returns ErrOrganizationNotFound for
+// a missing or foreign Organization.
+type Organizations interface {
+	ListUserOrganizations(ctx context.Context, userID string) ([]tenancy.Organization, error)
+	GetUserOrganization(ctx context.Context, userID, organizationID string) (tenancy.Organization, error)
+}
 
 // Sessions is the authentication surface the HTTP API needs from identity.
 // Operations declare their authentication mode; the middleware authenticates
@@ -508,6 +518,74 @@ func registerAuth(api *API) {
 			return nil, identity.ErrSessionInvalid
 		}
 		return &usersMeOutput{Body: userBodyFrom(session.User)}, nil
+	})
+}
+
+type organizationBody struct {
+	ID   string `json:"id" doc:"Organization ID."`
+	Slug string `json:"slug" doc:"Organization slug."`
+	Name string `json:"name" doc:"Organization name."`
+}
+
+func organizationBodyFrom(organization tenancy.Organization) organizationBody {
+	return organizationBody{ID: organization.ID, Slug: organization.Slug, Name: organization.Name}
+}
+
+type listOrganizationsOutput struct {
+	Body []organizationBody `nullable:"false"`
+}
+
+type getOrganizationInput struct {
+	OrganizationID string `path:"organization_id" doc:"Organization ID."`
+}
+
+type getOrganizationOutput struct {
+	Body organizationBody
+}
+
+// registerOrganizations registers the Organization reads. Both return only
+// Organizations where the signed-in User holds a Membership; list results are
+// ordered by slug and are complete, not paginated. Reads are not audited.
+func registerOrganizations(api *API, organizations Organizations) {
+	Register[struct{}, listOrganizationsOutput](api, AuthPrincipal, huma.Operation{
+		OperationID: "listOrganizations",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/organizations",
+		Summary:     "List the Organizations where the caller holds a Membership",
+		Description: "Returns only Organizations where the caller holds a Membership, ordered by slug. The list is complete and not paginated.",
+		Tags:        []string{"organizations"},
+	}, func(ctx context.Context, _ *struct{}) (*listOrganizationsOutput, error) {
+		session, ok := sessionFromContext(ctx)
+		if !ok {
+			return nil, identity.ErrSessionInvalid
+		}
+		listed, err := organizations.ListUserOrganizations(ctx, session.User.ID)
+		if err != nil {
+			return nil, err
+		}
+		body := make([]organizationBody, 0, len(listed))
+		for _, organization := range listed {
+			body = append(body, organizationBodyFrom(organization))
+		}
+		return &listOrganizationsOutput{Body: body}, nil
+	})
+
+	Register[getOrganizationInput, getOrganizationOutput](api, AuthPrincipal, huma.Operation{
+		OperationID: "getOrganization",
+		Method:      http.MethodGet,
+		Path:        "/api/v1/organizations/{organization_id}",
+		Summary:     "Read one Organization where the caller holds a Membership",
+		Tags:        []string{"organizations"},
+	}, func(ctx context.Context, in *getOrganizationInput) (*getOrganizationOutput, error) {
+		session, ok := sessionFromContext(ctx)
+		if !ok {
+			return nil, identity.ErrSessionInvalid
+		}
+		organization, err := organizations.GetUserOrganization(ctx, session.User.ID, in.OrganizationID)
+		if err != nil {
+			return nil, err
+		}
+		return &getOrganizationOutput{Body: organizationBodyFrom(organization)}, nil
 	})
 }
 

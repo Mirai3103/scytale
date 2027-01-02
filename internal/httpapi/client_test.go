@@ -13,7 +13,7 @@ import (
 )
 
 func TestGeneratedClientReadsInstanceStatus(t *testing.T) {
-	api := httpapi.New(httpapi.Options{
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 		Sessions:               staticSessions{},
 		Logger:                 discardLogger(),
 		Instance:               staticInstanceState{initialized: true},

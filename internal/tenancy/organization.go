@@ -158,6 +158,58 @@ func (s *Service) CreateMembership(ctx context.Context, tx pgx.Tx, in CreateMemb
 	return membershipID.String(), nil
 }
 
+// ListUserOrganizations returns every Organization where userID holds an
+// Organization Membership, ordered by slug. The list is complete (not
+// paginated) and empty when the User belongs to no Organization.
+func (s *Service) ListUserOrganizations(ctx context.Context, userID string) ([]Organization, error) {
+	id, err := uuid.Parse(userID)
+	if err != nil {
+		return nil, errors.New("user ID must be a UUID")
+	}
+	rows, err := db.New(s.pool).ListUserOrganizations(ctx, pgtype.UUID{Bytes: id, Valid: true})
+	if err != nil {
+		return nil, fmt.Errorf("list organizations for user: %w", err)
+	}
+	organizations := make([]Organization, 0, len(rows))
+	for _, row := range rows {
+		organizations = append(organizations, organizationFromRow(row.ID, row.Slug, row.Name))
+	}
+	return organizations, nil
+}
+
+// GetUserOrganization returns one Organization only when userID holds an
+// Organization Membership in it. A missing Organization and a foreign one both
+// return ErrOrganizationNotFound.
+func (s *Service) GetUserOrganization(ctx context.Context, userID, organizationID string) (Organization, error) {
+	orgID, err := uuid.Parse(organizationID)
+	if err != nil {
+		return Organization{}, ErrInvalidOrganizationID
+	}
+	userUUID, err := uuid.Parse(userID)
+	if err != nil {
+		return Organization{}, errors.New("user ID must be a UUID")
+	}
+	row, err := db.New(s.pool).GetUserOrganization(ctx, db.GetUserOrganizationParams{
+		ID:     pgtype.UUID{Bytes: orgID, Valid: true},
+		UserID: pgtype.UUID{Bytes: userUUID, Valid: true},
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Organization{}, ErrOrganizationNotFound
+		}
+		return Organization{}, fmt.Errorf("read organization for user: %w", err)
+	}
+	return organizationFromRow(row.ID, row.Slug, row.Name), nil
+}
+
+func organizationFromRow(id pgtype.UUID, slug, name string) Organization {
+	organization := Organization{Slug: slug, Name: name}
+	if id.Valid {
+		organization.ID = uuid.UUID(id.Bytes).String()
+	}
+	return organization
+}
+
 func isUniqueViolation(err error, constraint string) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == constraint

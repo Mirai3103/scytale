@@ -1,4 +1,17 @@
-import type { InstanceStatusBody, Problem, UserBody } from "../api/generated";
+import type { InstanceStatusBody, OrganizationBody, Problem, UserBody } from "../api/generated";
+
+/** The default Organization returned by the mock API. */
+export const DEFAULT_ORGANIZATION_ID = "0192f3a4-5b6c-7d8e-9f00-000000000045";
+
+/** Mock Organization typed from the generated client. */
+export function organization(overrides: Partial<OrganizationBody> = {}): OrganizationBody {
+  return {
+    id: DEFAULT_ORGANIZATION_ID,
+    slug: "acme-corp",
+    name: "Acme Corp",
+    ...overrides,
+  };
+}
 
 /** Mock response body typed from the generated client. */
 export function instanceStatus(overrides: Partial<InstanceStatusBody> = {}): InstanceStatusBody {

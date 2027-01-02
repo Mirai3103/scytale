@@ -23,7 +23,7 @@ func webAssets() fstest.MapFS {
 }
 
 func TestUISharesOriginWithAPIAndSetsSecurityHeaders(t *testing.T) {
-	api := httpapi.New(httpapi.Options{
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 		Sessions: staticSessions{},
 		Logger:   discardLogger(),
 		Instance: staticInstanceState{},
@@ -65,7 +65,7 @@ func TestUISharesOriginWithAPIAndSetsSecurityHeaders(t *testing.T) {
 }
 
 func TestUnknownAPIPathStaysProblemAndIsNotSwallowedByUI(t *testing.T) {
-	api := httpapi.New(httpapi.Options{
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 		Sessions: staticSessions{},
 		Logger:   discardLogger(),
 		Instance: staticInstanceState{},
@@ -96,7 +96,7 @@ func TestUnknownAPIPathStaysProblemAndIsNotSwallowedByUI(t *testing.T) {
 }
 
 func TestAPIResponsesAlsoCarrySecurityHeaders(t *testing.T) {
-	api := httpapi.New(httpapi.Options{
+	api := httpapi.New(httpapi.Options{Organizations: staticOrganizations{},
 		Sessions: staticSessions{},
 		Logger:   discardLogger(),
 		Instance: staticInstanceState{},

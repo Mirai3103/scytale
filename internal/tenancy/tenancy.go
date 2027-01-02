@@ -58,6 +58,15 @@ var ErrRoleNotFound = errors.New("organization role not found")
 // already taken by another Organization in the Instance.
 var ErrSlugInUse = errors.New("organization slug is already in use")
 
+// ErrOrganizationNotFound reports that the Organization does not exist or the
+// caller holds no Membership in it. Both cases return the same error so a
+// caller cannot tell them apart.
+var ErrOrganizationNotFound = errors.New("organization not found")
+
+// ErrInvalidOrganizationID reports a malformed Organization ID. The error
+// never echoes the submitted value.
+var ErrInvalidOrganizationID = errors.New("organization ID must be a UUID")
+
 // Options configures a Service. Audit is required: every Organization creation
 // writes organization.created in the caller's transaction.
 type Options struct {

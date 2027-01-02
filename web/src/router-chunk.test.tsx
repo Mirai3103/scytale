@@ -9,12 +9,12 @@ vi.mock("./lib/reload", () => ({ reloadPage: vi.fn() }));
 describe("app router chunk failure", () => {
   it("shows the Reload panel inside the layout and never reloads by itself", async () => {
     vi.resetModules();
-    vi.doMock("./features/instance/instance-status-page", () => ({
+    vi.doMock("./features/organizations/projects-page", () => ({
       // The lazy loader reads this export; throwing here rejects the lazy
       // import with a browser-style chunk error, as a failed fetch would.
-      get InstanceStatusPage() {
+      get ProjectsPage() {
         throw new Error(
-          "Failed to fetch dynamically imported module: http://localhost/assets/instance-status-page.js",
+          "Failed to fetch dynamically imported module: http://localhost/assets/projects-page.js",
         );
       },
     }));
@@ -23,7 +23,11 @@ describe("app router chunk failure", () => {
       const [{ createAppRouter }, { createQueryClient }, { configureApiClient }] =
         await Promise.all([import("./router"), import("./app"), import("./api/client")]);
       configureApiClient();
-      const router = createAppRouter(createMemoryHistory({ initialEntries: ["/"] }));
+      const router = createAppRouter(
+        createMemoryHistory({
+          initialEntries: [`/orgs/${DEFAULT_ORGANIZATION_ID}/projects`],
+        }),
+      );
       render(
         <QueryClientProvider client={createQueryClient()}>
           <RouterProvider router={router} />
@@ -33,12 +37,12 @@ describe("app router chunk failure", () => {
       expect(
         await screen.findByRole("heading", { name: "A newer version of Scytale is available" }),
       ).toBeInTheDocument();
-      // The header stays: the error renders inside the page's <main>.
+      // The layout stays: the error renders inside the page's <main>.
       expect(screen.getByRole("banner")).toHaveTextContent("Scytale");
       expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
       expect(reloadPage).not.toHaveBeenCalled();
     } finally {
-      vi.doUnmock("./features/instance/instance-status-page");
+      vi.doUnmock("./features/organizations/projects-page");
     }
   });
 });
