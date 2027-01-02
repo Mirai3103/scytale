@@ -503,6 +503,10 @@ func TestBinaryBootstrapRejectsOversizedPasswordInput(t *testing.T) {
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
 	oversized := markers.Password + strings.Repeat("x", 1<<20)
+	// A single environment entry above MAX_ARG_STRLEN (128 KiB on Linux) fails
+	// execve before the binary runs, so the environment source uses a value
+	// above the 512-byte password bound that still fits an environment entry.
+	oversizedEnv := markers.Password + strings.Repeat("x", 8192)
 
 	cases := []struct {
 		name  string
@@ -527,7 +531,7 @@ func TestBinaryBootstrapRejectsOversizedPasswordInput(t *testing.T) {
 		{
 			name: "password environment setting",
 			setup: func(*testing.T, string) ([]string, []string, string) {
-				return bootstrapCommandArgs(bootstrapUser, "ada@example.com", bootstrapOrg), []string{"SCYTALE_BOOTSTRAP_PASSWORD=" + oversized}, ""
+				return bootstrapCommandArgs(bootstrapUser, "ada@example.com", bootstrapOrg), []string{"SCYTALE_BOOTSTRAP_PASSWORD=" + oversizedEnv}, ""
 			},
 		},
 		{
