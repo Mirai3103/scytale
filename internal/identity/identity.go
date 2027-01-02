@@ -3,12 +3,14 @@ package identity
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/Mirai3103/scytale/internal/audit"
 	"github.com/Mirai3103/scytale/internal/identity/internal/db"
+	"github.com/Mirai3103/scytale/internal/redact"
 	"github.com/Mirai3103/scytale/internal/tenancy"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -39,17 +41,26 @@ type Options struct {
 	// Max-Age at math.MaxInt32 seconds.
 	WebSessionIdleTTL time.Duration
 	WebSessionMaxTTL  time.Duration
+	// BootstrapToken is SCYTALE_BOOTSTRAP_TOKEN. An empty value means browser
+	// setup cannot succeed while a token is required.
+	BootstrapToken redact.Value
+	// BootstrapTokenRequired reports whether browser setup requires the
+	// bootstrap token: the public URL is not a loopback address.
+	BootstrapTokenRequired bool
 }
 
 // Service is the public interface of the identity module.
 type Service struct {
-	pool              *pgxpool.Pool
-	queries           *db.Queries
-	audit             *audit.Service
-	tenancy           *tenancy.Service
-	now               func() time.Time
-	webSessionIdleTTL time.Duration
-	webSessionMaxTTL  time.Duration
+	pool                     *pgxpool.Pool
+	queries                  *db.Queries
+	audit                    *audit.Service
+	tenancy                  *tenancy.Service
+	now                      func() time.Time
+	webSessionIdleTTL        time.Duration
+	webSessionMaxTTL         time.Duration
+	bootstrapTokenHash       [sha256.Size]byte
+	bootstrapTokenConfigured bool
+	bootstrapTokenRequired   bool
 }
 
 // New returns a Service backed by pool.
@@ -69,14 +80,18 @@ func New(pool *pgxpool.Pool, opts Options) *Service {
 	if maxTTL < time.Second {
 		maxTTL = time.Second
 	}
+	token := opts.BootstrapToken.Reveal()
 	return &Service{
-		pool:              pool,
-		queries:           db.New(pool),
-		audit:             opts.Audit,
-		tenancy:           opts.Tenancy,
-		now:               now,
-		webSessionIdleTTL: idleTTL,
-		webSessionMaxTTL:  maxTTL,
+		pool:                     pool,
+		queries:                  db.New(pool),
+		audit:                    opts.Audit,
+		tenancy:                  opts.Tenancy,
+		now:                      now,
+		webSessionIdleTTL:        idleTTL,
+		webSessionMaxTTL:         maxTTL,
+		bootstrapTokenHash:       sha256.Sum256([]byte(token)),
+		bootstrapTokenConfigured: token != "",
+		bootstrapTokenRequired:   opts.BootstrapTokenRequired,
 	}
 }
 

@@ -37,6 +37,10 @@ func (noSessions) Authenticate(context.Context, string) (identity.Session, error
 	return identity.Session{}, identity.ErrSessionInvalid
 }
 
+func (noSessions) Setup(context.Context, identity.SetupInput) (identity.SetupResult, error) {
+	return identity.SetupResult{}, identity.ErrBootstrapTokenInvalid
+}
+
 // noOrganizations only satisfies the API constructor while the OpenAPI
 // document is generated; no request is served here.
 type noOrganizations struct{}

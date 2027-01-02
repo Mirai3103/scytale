@@ -389,9 +389,59 @@ type domainErrorMapping struct {
 	detail string
 }
 
+// validationErrorMapping maps a domain validation error to the request field
+// whose rule it names. The error text is a fixed rule message and never
+// contains the submitted value.
+type validationErrorMapping struct {
+	target   error
+	location string
+}
+
+// validationErrorMappings turns the shared bootstrap and password validation
+// errors into 422 field errors on the matching setup fields.
+var validationErrorMappings = []validationErrorMapping{
+	{target: identity.ErrInvalidUserName, location: "body.name"},
+	{target: identity.ErrUserNameBlank, location: "body.name"},
+	{target: identity.ErrUserNameControlCharacter, location: "body.name"},
+	{target: identity.ErrUserNameInvalidUTF8, location: "body.name"},
+	{target: identity.ErrInvalidEmail, location: "body.email"},
+	{target: identity.ErrPasswordTooShort, location: "body.password"},
+	{target: identity.ErrPasswordTooLong, location: "body.password"},
+	{target: identity.ErrPasswordControlCharacter, location: "body.password"},
+	{target: identity.ErrPasswordInvalidUTF8, location: "body.password"},
+	{target: tenancy.ErrInvalidOrganizationName, location: "body.organization_name"},
+	{target: tenancy.ErrOrganizationNameBlank, location: "body.organization_name"},
+	{target: tenancy.ErrOrganizationNameControlCharacter, location: "body.organization_name"},
+	{target: tenancy.ErrOrganizationNameInvalidUTF8, location: "body.organization_name"},
+}
+
 // domainErrorMappings maps module errors to statuses. Modules never choose
 // HTTP statuses themselves; every mapping lives here.
 var domainErrorMappings = []domainErrorMapping{
+	{
+		target: identity.ErrAlreadyInitialized,
+		status: http.StatusConflict,
+		code:   CodeConflict,
+		detail: "The Instance is already initialized.",
+	},
+	{
+		target: identity.ErrBootstrapTokenInvalid,
+		status: http.StatusForbidden,
+		code:   CodeForbidden,
+		detail: "The bootstrap token is not valid.",
+	},
+	{
+		target: identity.ErrEmailInUse,
+		status: http.StatusConflict,
+		code:   CodeConflict,
+		detail: "The email is already in use.",
+	},
+	{
+		target: tenancy.ErrSlugInUse,
+		status: http.StatusConflict,
+		code:   CodeConflict,
+		detail: "The Organization slug is already in use.",
+	},
 	{
 		target: identity.ErrInstanceStateMissing,
 		status: http.StatusServiceUnavailable,
@@ -449,6 +499,14 @@ func (a *API) mapError(ctx context.Context, err error) error {
 			mapped := problemFor(mapping.status, mapping.code, mapping.detail)
 			mapped.RequestID = requestIDFromContext(ctx)
 			return mapped
+		}
+	}
+	for _, mapping := range validationErrorMappings {
+		if errors.Is(err, mapping.target) {
+			validation := problemFor(http.StatusUnprocessableEntity, CodeValidationFailed, "The request failed validation.")
+			validation.Errors = []FieldError{{Location: mapping.location, Message: err.Error()}}
+			validation.RequestID = requestIDFromContext(ctx)
+			return validation
 		}
 	}
 	if a.logger != nil {

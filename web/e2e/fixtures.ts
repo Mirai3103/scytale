@@ -207,7 +207,7 @@ async function dropDatabase(adminURL: string, name: string): Promise<void> {
   }
 }
 
-async function startServer(databaseURL: string): Promise<ScytaleServer> {
+async function startServer(databaseURL: string, bootstrapToken: string): Promise<ScytaleServer> {
   const binary = resolveBinary();
   if (!binary) {
     throw new Error("server binary not found in bin/; run task e2e to build it first");
@@ -221,6 +221,7 @@ async function startServer(databaseURL: string): Promise<ScytaleServer> {
       SCYTALE_DATABASE_URL: databaseURL,
       SCYTALE_ROOT_KEY: crypto.randomBytes(32).toString("base64"),
       SCYTALE_PUBLIC_URL: "https://scytale.example.com",
+      SCYTALE_BOOTSTRAP_TOKEN: bootstrapToken,
       SCYTALE_LISTEN_ADDR: "127.0.0.1:0",
       SCYTALE_LOG_LEVEL: "info",
     },
@@ -376,8 +377,7 @@ type Fixtures = {
 };
 
 export const test = base.extend<Fixtures>({
-  // biome-ignore lint/correctness/noEmptyPattern: Playwright requires an object destructuring pattern for a fixture function.
-  scytaleServer: async ({}, use) => {
+  scytaleServer: async ({ markers }, use) => {
     const adminURL = process.env.SCYTALE_TEST_DATABASE_URL;
     if (!adminURL) {
       throw new Error("SCYTALE_TEST_DATABASE_URL is required for e2e tests");
@@ -385,7 +385,7 @@ export const test = base.extend<Fixtures>({
     const database = await createDatabase(adminURL);
     let server: ScytaleServer | undefined;
     try {
-      server = await startServer(database.url);
+      server = await startServer(database.url, markers.token);
       await use(server);
     } finally {
       await server?.stop();

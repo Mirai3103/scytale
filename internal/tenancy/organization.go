@@ -25,6 +25,11 @@ type Organization struct {
 type CreateOrganizationInput struct {
 	Name  string
 	Actor audit.Actor
+	// Request metadata recorded on the organization.created Audit Event. The
+	// host command leaves these empty; web setup fills them from the request.
+	RequestID string
+	ClientIP  string
+	UserAgent string
 }
 
 // CreateOrganization inserts the Organization and its built-in Roles inside tx
@@ -73,10 +78,13 @@ func (s *Service) CreateOrganization(ctx context.Context, tx pgx.Tx, in CreateOr
 	}
 	event := audit.OrganizationCreated{
 		Snapshot: audit.Snapshot{
-			Outcome: audit.OutcomeSuccess,
-			Scope:   audit.Scope{Kind: audit.ScopeInstance},
-			Actor:   in.Actor,
-			Target:  audit.Target{ID: orgID.String(), Name: in.Name},
+			Outcome:   audit.OutcomeSuccess,
+			Scope:     audit.Scope{Kind: audit.ScopeInstance},
+			Actor:     in.Actor,
+			Target:    audit.Target{ID: orgID.String(), Name: in.Name},
+			RequestID: in.RequestID,
+			ClientIP:  in.ClientIP,
+			UserAgent: in.UserAgent,
 		},
 		Slug: slug,
 	}

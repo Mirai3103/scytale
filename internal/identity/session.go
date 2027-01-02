@@ -143,17 +143,10 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 		}
 	}
 
-	rawToken := make([]byte, sessionTokenBytes)
-	if _, err := rand.Read(rawToken); err != nil {
-		return LoginResult{}, fmt.Errorf("generate session token: %w", err)
-	}
-	token := base64.RawURLEncoding.EncodeToString(rawToken)
-	tokenHash := sha256.Sum256(rawToken)
-	sessionID, err := uuid.NewV7()
+	session, err := s.newWebSession(now)
 	if err != nil {
-		return LoginResult{}, fmt.Errorf("generate session identifier: %w", err)
+		return LoginResult{}, err
 	}
-	expiresAt := now.Add(s.webSessionMaxTTL)
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -161,16 +154,8 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := db.New(tx)
-	if err := queries.InsertUserSession(ctx, db.InsertUserSessionParams{
-		ID:         pgtype.UUID{Bytes: sessionID, Valid: true},
-		UserID:     user.ID,
-		TokenHash:  tokenHash[:],
-		ClientType: "web",
-		CreatedAt:  pgtype.Timestamptz{Time: now, Valid: true},
-		LastSeenAt: pgtype.Timestamptz{Time: now, Valid: true},
-		ExpiresAt:  pgtype.Timestamptz{Time: expiresAt, Valid: true},
-	}); err != nil {
-		return LoginResult{}, fmt.Errorf("insert User Session: %w", err)
+	if err := insertUserSession(ctx, queries, user.ID, now, session); err != nil {
+		return LoginResult{}, err
 	}
 	if needsRehash {
 		if err := queries.UpdateUserPasswordHash(ctx, db.UpdateUserPasswordHashParams{
@@ -197,6 +182,30 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	if err := tx.Commit(ctx); err != nil {
 		return LoginResult{}, fmt.Errorf("commit login transaction: %w", err)
 	}
+	return LoginResult{
+		Token:     redact.New(session.token),
+		ExpiresAt: session.expiresAt,
+		MaxAge:    session.maxAge,
+		User:      userFromRow(user.ID, user.Name, user.Email, user.IsInstanceAdmin),
+	}, nil
+}
+
+// webSession is a newly generated web User Session token and its lifetime.
+// token is the raw cookie value and must only reach the response cookie.
+type webSession struct {
+	token     string
+	tokenHash [sha256.Size]byte
+	expiresAt time.Time
+	maxAge    int
+}
+
+// newWebSession generates 32 random bytes encoded for the cookie and computes
+// the session's expiry and cookie Max-Age. It does not touch the database.
+func (s *Service) newWebSession(now time.Time) (webSession, error) {
+	rawToken := make([]byte, sessionTokenBytes)
+	if _, err := rand.Read(rawToken); err != nil {
+		return webSession{}, fmt.Errorf("generate session token: %w", err)
+	}
 	maxAge := math.MaxInt32
 	if seconds := s.webSessionMaxTTL / time.Second; seconds < math.MaxInt32 {
 		maxAge = int(seconds)
@@ -204,12 +213,33 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	if maxAge < 1 {
 		maxAge = 1
 	}
-	return LoginResult{
-		Token:     redact.New(token),
-		ExpiresAt: expiresAt,
-		MaxAge:    maxAge,
-		User:      userFromRow(user.ID, user.Name, user.Email, user.IsInstanceAdmin),
+	return webSession{
+		token:     base64.RawURLEncoding.EncodeToString(rawToken),
+		tokenHash: sha256.Sum256(rawToken),
+		expiresAt: now.Add(s.webSessionMaxTTL),
+		maxAge:    maxAge,
 	}, nil
+}
+
+// insertUserSession stores one web User Session inside the caller's
+// transaction. The raw token is never stored, only its SHA-256 hash.
+func insertUserSession(ctx context.Context, queries *db.Queries, userID pgtype.UUID, now time.Time, session webSession) error {
+	sessionID, err := uuid.NewV7()
+	if err != nil {
+		return fmt.Errorf("generate session identifier: %w", err)
+	}
+	if err := queries.InsertUserSession(ctx, db.InsertUserSessionParams{
+		ID:         pgtype.UUID{Bytes: sessionID, Valid: true},
+		UserID:     userID,
+		TokenHash:  session.tokenHash[:],
+		ClientType: "web",
+		CreatedAt:  pgtype.Timestamptz{Time: now, Valid: true},
+		LastSeenAt: pgtype.Timestamptz{Time: now, Valid: true},
+		ExpiresAt:  pgtype.Timestamptz{Time: session.expiresAt, Valid: true},
+	}); err != nil {
+		return fmt.Errorf("insert User Session: %w", err)
+	}
+	return nil
 }
 
 // sessionRefreshInterval bounds how often last_seen_at is written: at most

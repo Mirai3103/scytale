@@ -537,10 +537,12 @@ func serve(
 	}()
 	tenancyService := tenancy.New(pool, tenancy.Options{Audit: auditService})
 	identityService := identity.New(pool, identity.Options{
-		Audit:             auditService,
-		Tenancy:           tenancyService,
-		WebSessionIdleTTL: cfg.WebSessionIdleTTL,
-		WebSessionMaxTTL:  cfg.WebSessionMaxTTL,
+		Audit:                  auditService,
+		Tenancy:                tenancyService,
+		WebSessionIdleTTL:      cfg.WebSessionIdleTTL,
+		WebSessionMaxTTL:       cfg.WebSessionMaxTTL,
+		BootstrapToken:         cfg.BootstrapToken,
+		BootstrapTokenRequired: cfg.BootstrapTokenRequired(),
 	})
 	maintenanceRunner := maintenance.New(maintenance.Options{
 		Pool:   pool,

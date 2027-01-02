@@ -93,6 +93,31 @@ components:
         - request_id
         - errors
       type: object
+    SetupBody:
+      additionalProperties: false
+      properties:
+        bootstrap_token:
+          description: Bootstrap token. Required when the Instance's public URL is not a loopback address.
+          type: string
+        email:
+          description: Email address of the first Instance Admin User; matched regardless of case and surrounding spaces.
+          maxLength: 254
+          type: string
+        name:
+          description: Display name of the first Instance Admin User.
+          type: string
+        organization_name:
+          description: Name of the first Organization.
+          type: string
+        password:
+          description: Password of the first Instance Admin User, never trimmed.
+          type: string
+      required:
+        - name
+        - email
+        - password
+        - organization_name
+      type: object
     UserBody:
       additionalProperties: false
       properties:
@@ -182,6 +207,37 @@ paths:
       tags:
         - auth
       x-scytale-auth: user
+  /api/v1/instance/setup:
+    post:
+      description: Claims an uninitialized Instance by creating the first Instance Admin User, the first Organization and the User's Organization Membership with the admin Role, and starts a web User Session. Requires the bootstrap token unless the public URL is a loopback address. Returns 409 when the Instance is already initialized, checked before the bootstrap token.
+      operationId: setupInstance
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetupBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserBody"
+          description: OK
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Error
+      summary: Claim the Instance and start a web User Session
+      tags:
+        - instance
+      x-scytale-auth: public
   /api/v1/instance/status:
     get:
       operationId: getInstanceStatus

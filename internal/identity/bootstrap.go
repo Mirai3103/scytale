@@ -53,6 +53,9 @@ type BootstrapInput struct {
 	// Audit Events: Server Operator for the host command, Unauthenticated for
 	// web setup.
 	Actor audit.Actor
+	// RequestInfo is recorded on the success Audit Events. The host command
+	// leaves it empty; web setup fills it from the request.
+	RequestInfo RequestInfo
 }
 
 // BootstrapResult identifies what bootstrap created.
@@ -104,61 +107,89 @@ func NormalizeEmail(raw string) (string, error) {
 	return email, nil
 }
 
+// bootstrapOutcome is what one bootstrap transaction created. session is only
+// populated for web setup; the host command never creates a User Session.
+type bootstrapOutcome struct {
+	result  BootstrapResult
+	user    User
+	session webSession
+}
+
 // Bootstrap claims the Instance and creates the first Instance Admin User, the
 // first Organization and the User's Membership with the built-in admin Role in
 // one transaction, together with the instance.bootstrapped and
-// organization.created Audit Events. The atomic Instance claim makes it work
+// organization.created Audit Events. It is the host command's entry point and
+// never creates a User Session. The atomic Instance claim makes it work
 // exactly once even when two attempts run together: the loser gets
 // ErrAlreadyInitialized and nothing it wrote commits.
 func (s *Service) Bootstrap(ctx context.Context, in BootstrapInput) (BootstrapResult, error) {
-	if err := ValidateUserName(in.Name); err != nil {
-		return BootstrapResult{}, err
-	}
-	email, err := NormalizeEmail(in.Email)
+	outcome, err := s.bootstrap(ctx, in, false)
 	if err != nil {
 		return BootstrapResult{}, err
 	}
+	return outcome.result, nil
+}
+
+// bootstrap validates the input, hashes the password outside the transaction
+// and then claims the Instance and creates the User, Organization, Membership,
+// optional web User Session and Audit Events in one transaction.
+func (s *Service) bootstrap(ctx context.Context, in BootstrapInput, withSession bool) (bootstrapOutcome, error) {
+	if err := ValidateUserName(in.Name); err != nil {
+		return bootstrapOutcome{}, err
+	}
+	email, err := NormalizeEmail(in.Email)
+	if err != nil {
+		return bootstrapOutcome{}, err
+	}
 	if err := ValidatePassword(in.Password.Reveal()); err != nil {
-		return BootstrapResult{}, err
+		return bootstrapOutcome{}, err
 	}
 	if err := tenancy.ValidateOrganizationName(in.OrganizationName); err != nil {
-		return BootstrapResult{}, err
+		return bootstrapOutcome{}, err
 	}
 	if s.audit == nil {
-		return BootstrapResult{}, errors.New("identity: bootstrap requires an audit service")
+		return bootstrapOutcome{}, errors.New("identity: bootstrap requires an audit service")
 	}
 	if s.tenancy == nil {
-		return BootstrapResult{}, errors.New("identity: bootstrap requires a tenancy service")
+		return bootstrapOutcome{}, errors.New("identity: bootstrap requires a tenancy service")
 	}
 
 	// Hash outside the transaction so the expensive derivation never holds a
 	// database lock.
 	passwordHash, err := hashPassword(in.Password.Reveal())
 	if err != nil {
-		return BootstrapResult{}, err
+		return bootstrapOutcome{}, err
+	}
+	now := s.now().UTC()
+	var session webSession
+	if withSession {
+		session, err = s.newWebSession(now)
+		if err != nil {
+			return bootstrapOutcome{}, err
+		}
 	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return BootstrapResult{}, fmt.Errorf("begin bootstrap transaction: %w", err)
+		return bootstrapOutcome{}, fmt.Errorf("begin bootstrap transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := db.New(tx)
 
 	claim, err := queries.ClaimInstance(ctx)
 	if err != nil {
-		return BootstrapResult{}, fmt.Errorf("claim Instance: %w", err)
+		return bootstrapOutcome{}, fmt.Errorf("claim Instance: %w", err)
 	}
 	switch {
 	case !claim.InstanceExists:
-		return BootstrapResult{}, ErrInstanceStateMissing
+		return bootstrapOutcome{}, ErrInstanceStateMissing
 	case !claim.Claimed:
-		return BootstrapResult{}, ErrAlreadyInitialized
+		return bootstrapOutcome{}, ErrAlreadyInitialized
 	}
 
 	userID, err := uuid.NewV7()
 	if err != nil {
-		return BootstrapResult{}, fmt.Errorf("generate User identifier: %w", err)
+		return bootstrapOutcome{}, fmt.Errorf("generate User identifier: %w", err)
 	}
 	userUUID := pgtype.UUID{Bytes: userID, Valid: true}
 	if err := queries.InsertUser(ctx, db.InsertUserParams{
@@ -169,43 +200,63 @@ func (s *Service) Bootstrap(ctx context.Context, in BootstrapInput) (BootstrapRe
 		IsInstanceAdmin: true,
 	}); err != nil {
 		if isUniqueViolation(err, "users_email_unique") {
-			return BootstrapResult{}, ErrEmailInUse
+			return bootstrapOutcome{}, ErrEmailInUse
 		}
-		return BootstrapResult{}, fmt.Errorf("insert User: %w", err)
+		return bootstrapOutcome{}, fmt.Errorf("insert User: %w", err)
 	}
 
 	org, err := s.tenancy.CreateOrganization(ctx, tx, tenancy.CreateOrganizationInput{
-		Name:  in.OrganizationName,
-		Actor: in.Actor,
+		Name:      in.OrganizationName,
+		Actor:     in.Actor,
+		RequestID: in.RequestInfo.RequestID,
+		ClientIP:  in.RequestInfo.ClientIP,
+		UserAgent: in.RequestInfo.UserAgent,
 	})
 	if err != nil {
-		return BootstrapResult{}, err
+		return bootstrapOutcome{}, err
 	}
 	if _, err := s.tenancy.CreateMembership(ctx, tx, tenancy.CreateMembershipInput{
 		OrganizationID: org.ID,
 		UserID:         userID.String(),
 		RoleSlugs:      []string{tenancy.RoleAdmin},
 	}); err != nil {
-		return BootstrapResult{}, err
+		return bootstrapOutcome{}, err
+	}
+	if withSession {
+		if err := insertUserSession(ctx, queries, userUUID, now, session); err != nil {
+			return bootstrapOutcome{}, err
+		}
 	}
 
 	event := audit.InstanceBootstrapped{
 		Snapshot: audit.Snapshot{
-			Outcome: audit.OutcomeSuccess,
-			Scope:   audit.Scope{Kind: audit.ScopeInstance},
-			Actor:   in.Actor,
+			Outcome:   audit.OutcomeSuccess,
+			Scope:     audit.Scope{Kind: audit.ScopeInstance},
+			Actor:     in.Actor,
+			RequestID: in.RequestInfo.RequestID,
+			ClientIP:  in.RequestInfo.ClientIP,
+			UserAgent: in.RequestInfo.UserAgent,
 		},
 	}
 	if err := s.audit.WriteChange(ctx, tx, event); err != nil {
-		return BootstrapResult{}, err
+		return bootstrapOutcome{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return BootstrapResult{}, fmt.Errorf("commit bootstrap transaction: %w", err)
+		return bootstrapOutcome{}, fmt.Errorf("commit bootstrap transaction: %w", err)
 	}
-	return BootstrapResult{
-		UserID:           userID.String(),
-		OrganizationID:   org.ID,
-		OrganizationSlug: org.Slug,
+	return bootstrapOutcome{
+		result: BootstrapResult{
+			UserID:           userID.String(),
+			OrganizationID:   org.ID,
+			OrganizationSlug: org.Slug,
+		},
+		user: User{
+			ID:              userID.String(),
+			Name:            in.Name,
+			Email:           email,
+			IsInstanceAdmin: true,
+		},
+		session: session,
 	}, nil
 }
 

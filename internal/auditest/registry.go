@@ -214,21 +214,26 @@ func bootstrapAuditService(env Env) *audit.Service {
 	return audit.New(env.Pool, audit.Options{})
 }
 
-// runInstanceBootstrapped runs the real Instance bootstrap, which claims the
-// Instance, creates the User, Organization, Membership and both Audit Events
-// in one transaction.
+// runInstanceBootstrapped runs the real browser setup path, which claims the
+// Instance, creates the User, Organization, Membership, web User Session and
+// both Audit Events in one transaction. The forced failure on
+// instance.bootstrapped must roll back the session too.
 func runInstanceBootstrapped(ctx context.Context, env Env) error {
 	auditService := bootstrapAuditService(env)
+	const token = "auditest bootstrap token"
 	service := identity.New(env.Pool, identity.Options{
-		Audit:   auditService,
-		Tenancy: tenancy.New(env.Pool, tenancy.Options{Audit: auditService}),
+		Audit:                  auditService,
+		Tenancy:                tenancy.New(env.Pool, tenancy.Options{Audit: auditService}),
+		BootstrapToken:         redact.New(token),
+		BootstrapTokenRequired: true,
 	})
-	_, err := service.Bootstrap(ctx, identity.BootstrapInput{
+	_, err := service.Setup(ctx, identity.SetupInput{
 		Name:             "Ada Lovelace",
 		Email:            "ada@example.com",
 		Password:         redact.New("bootstrap password 1"),
 		OrganizationName: "Acme Corp",
-		Actor:            audit.Actor{Kind: audit.ActorServerOperator},
+		BootstrapToken:   redact.New(token),
+		RequestInfo:      identity.RequestInfo{RequestID: "auditest-setup"},
 	})
 	return err
 }
@@ -270,6 +275,7 @@ func verifyOrganizationCreatedRolledBack(ctx context.Context, env Env) error {
 func requireEmptyBootstrapTables(ctx context.Context, env Env) error {
 	for _, table := range []string{
 		"users",
+		"user_sessions",
 		"organizations",
 		"organization_roles",
 		"organization_memberships",

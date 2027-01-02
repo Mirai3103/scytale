@@ -1068,6 +1068,23 @@ func TestBootstrapTokenRequiredFollowsPublicURL(t *testing.T) {
 	}
 }
 
+func TestParseAllowsMissingBootstrapTokenOnNonLoopback(t *testing.T) {
+	cfg, _, err := parse(t, []string{
+		"SCYTALE_DATABASE_URL=" + baseDB,
+		"SCYTALE_ROOT_KEY=" + testRootKeyHex,
+		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+	})
+	if err != nil {
+		t.Fatalf("Parse() error = %v, missing bootstrap token must not stop startup", err)
+	}
+	if !cfg.BootstrapTokenRequired() {
+		t.Error("BootstrapTokenRequired() = false, want true for a non-loopback public URL")
+	}
+	if !cfg.BootstrapToken.IsEmpty() {
+		t.Error("BootstrapToken is not empty when SCYTALE_BOOTSTRAP_TOKEN is unset")
+	}
+}
+
 func TestTestDatabaseURLReadsEnvironment(t *testing.T) {
 	t.Setenv("SCYTALE_TEST_DATABASE_URL", "postgres://example/test")
 	if got := config.TestDatabaseURL(); got != "postgres://example/test" {
