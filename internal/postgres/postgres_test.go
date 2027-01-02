@@ -2,11 +2,15 @@ package postgres_test
 
 import (
 	"context"
+	"io/fs"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Mirai3103/scytale/internal/postgres"
+	"github.com/Mirai3103/scytale/internal/postgres/migrations"
 	"github.com/Mirai3103/scytale/internal/testdb"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestMigrateBringsEmptyDatabaseToCurrentSchema(t *testing.T) {
@@ -78,5 +82,246 @@ func TestEmptyDatabaseIsNotCurrent(t *testing.T) {
 	}
 	if current {
 		t.Fatal("SchemaCurrent() = true on empty database, want false")
+	}
+}
+
+func openTestPool(t *testing.T, databaseURL string) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	pool, err := postgres.Open(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := pool.Ping(ctx); err != nil {
+		t.Fatalf("ping database: %v", err)
+	}
+	return pool
+}
+
+func mustRelease(t *testing.T, raw string) postgres.Release {
+	t.Helper()
+	release, err := postgres.ParseRelease(raw)
+	if err != nil {
+		t.Fatalf("ParseRelease(%q): %v", raw, err)
+	}
+	return release
+}
+
+func TestInspectSchemaReportsStates(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.EmptyURL(t))
+	dev := postgres.DevelopmentRelease()
+
+	info, err := postgres.InspectSchema(ctx, pool, dev)
+	if err != nil {
+		t.Fatalf("InspectSchema() on empty database error = %v", err)
+	}
+	if info.State != postgres.SchemaStateBehind || info.AppliedVersion != 0 || info.LatestVersion == 0 {
+		t.Fatalf("empty database info = %+v, want behind at applied 0", info)
+	}
+
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+	info, err = postgres.InspectSchema(ctx, pool, dev)
+	if err != nil {
+		t.Fatalf("InspectSchema() error = %v", err)
+	}
+	if info.State != postgres.SchemaStateCurrent || info.AppliedVersion != info.LatestVersion {
+		t.Fatalf("migrated database info = %+v, want current at latest", info)
+	}
+	if info.RequiredRelease != "0.1.0" {
+		t.Errorf("RequiredRelease = %q, want 0.1.0", info.RequiredRelease)
+	}
+
+	info, err = postgres.InspectSchema(ctx, pool, mustRelease(t, "0.1.0"))
+	if err != nil || info.State != postgres.SchemaStateCurrent {
+		t.Fatalf("InspectSchema(0.1.0) = %+v, %v; want current", info, err)
+	}
+	info, err = postgres.InspectSchema(ctx, pool, mustRelease(t, "0.0.9"))
+	if err != nil {
+		t.Fatalf("InspectSchema(0.0.9) error = %v", err)
+	}
+	if info.State != postgres.SchemaStateNeedsNewerRelease || info.RequiredRelease != "0.1.0" {
+		t.Fatalf("InspectSchema(0.0.9) = %+v, want needs newer release 0.1.0", info)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE schema_release SET minimum_release = '99.0.0'`); err != nil {
+		t.Fatalf("raise minimum release: %v", err)
+	}
+	info, err = postgres.InspectSchema(ctx, pool, mustRelease(t, "98.0.0"))
+	if err != nil {
+		t.Fatalf("InspectSchema(98.0.0) error = %v", err)
+	}
+	if info.State != postgres.SchemaStateNeedsNewerRelease || info.RequiredRelease != "99.0.0" {
+		t.Fatalf("InspectSchema(98.0.0) = %+v, want needs newer release 99.0.0", info)
+	}
+	info, err = postgres.InspectSchema(ctx, pool, dev)
+	if err != nil || info.State != postgres.SchemaStateCurrent {
+		t.Fatalf("dev InspectSchema() = %+v, %v; want current as newest release", info, err)
+	}
+
+	latest := info.LatestVersion
+	if _, err := pool.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES ($1, true)`, latest+1); err != nil {
+		t.Fatalf("record newer schema version: %v", err)
+	}
+	info, err = postgres.InspectSchema(ctx, pool, dev)
+	if err != nil {
+		t.Fatalf("InspectSchema() on newer schema error = %v", err)
+	}
+	if info.State != postgres.SchemaStateAhead || info.AppliedVersion != latest+1 {
+		t.Fatalf("newer schema info = %+v, want ahead at %d", info, latest+1)
+	}
+	current, err := postgres.SchemaCurrent(ctx, pool)
+	if err != nil || current {
+		t.Errorf("SchemaCurrent() on newer schema = %v, %v; want false, nil", current, err)
+	}
+}
+
+func TestMigrateRefusesSchemaNewerThanEmbedded(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.URL(t))
+	latest := appliedVersionForTest(t, pool)
+	if _, err := pool.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES ($1, true)`, latest+1); err != nil {
+		t.Fatalf("record newer schema version: %v", err)
+	}
+	err := postgres.Migrate(ctx, pool)
+	if err == nil {
+		t.Fatal("Migrate() on a newer schema error = nil, want refusal")
+	}
+	if !strings.Contains(err.Error(), "newer than") {
+		t.Errorf("Migrate() error = %q, want it to say the schema is newer", err)
+	}
+}
+
+func TestMigrateFailsWhenReleaseRecordMissing(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.URL(t))
+	if _, err := pool.Exec(ctx, `DELETE FROM schema_release WHERE version = 2`); err != nil {
+		t.Fatalf("delete release record: %v", err)
+	}
+	err := postgres.Migrate(ctx, pool)
+	if err == nil || !strings.Contains(err.Error(), "does not record") {
+		t.Errorf("Migrate() error = %v, want missing release record error", err)
+	}
+	_, err = postgres.InspectSchema(ctx, pool, postgres.DevelopmentRelease())
+	if err == nil || !strings.Contains(err.Error(), "does not record") {
+		t.Errorf("InspectSchema() error = %v, want missing release record error", err)
+	}
+}
+
+func appliedVersionForTest(t *testing.T, pool *pgxpool.Pool) int64 {
+	t.Helper()
+	var version int64
+	if err := pool.QueryRow(context.Background(), `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied`).Scan(&version); err != nil {
+		t.Fatalf("read applied version: %v", err)
+	}
+	return version
+}
+
+func databaseBeforeSchemaReleaseForTest(t *testing.T) string {
+	t.Helper()
+	ctx := context.Background()
+	databaseURL := testdb.EmptyURL(t)
+	pool := openTestPool(t, databaseURL)
+	if err := postgres.Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TABLE schema_release`); err != nil {
+		t.Fatalf("drop schema_release: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM goose_db_version WHERE version_id = 3`); err != nil {
+		t.Fatalf("remove migration 3 record: %v", err)
+	}
+	return databaseURL
+}
+
+func TestMigrateSerializesReplicasWithSessionAdvisoryLock(t *testing.T) {
+	ctx := context.Background()
+	databaseURL := databaseBeforeSchemaReleaseForTest(t)
+	pool := openTestPool(t, databaseURL)
+	locker := openTestPool(t, databaseURL)
+
+	conn, err := locker.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		conn.Release()
+		t.Fatalf("begin lock transaction: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE goose_db_version IN ACCESS EXCLUSIVE MODE`); err != nil {
+		_ = tx.Rollback(ctx)
+		conn.Release()
+		t.Fatalf("lock goose_db_version: %v", err)
+	}
+
+	results := make(chan error, 2)
+	for range 2 {
+		go func() {
+			results <- postgres.Migrate(ctx, pool)
+		}()
+	}
+	waitForAdvisoryLockCountsForTest(t, locker, 1, 1)
+
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatalf("release table lock: %v", err)
+	}
+	conn.Release()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Errorf("concurrent Migrate() error = %v", err)
+		}
+	}
+	current, err := postgres.SchemaCurrent(ctx, pool)
+	if err != nil || !current {
+		t.Fatalf("SchemaCurrent() = %v, %v; want true, nil after concurrent migrations", current, err)
+	}
+}
+
+func waitForAdvisoryLockCountsForTest(t *testing.T, pool *pgxpool.Pool, granted, waiting int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var gotGranted, gotWaiting int64
+	for time.Now().Before(deadline) {
+		err := pool.QueryRow(context.Background(), `
+			SELECT count(*) FILTER (WHERE granted), count(*) FILTER (WHERE NOT granted)
+			FROM pg_locks
+			WHERE locktype = 'advisory'
+			  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&gotGranted, &gotWaiting)
+		if err == nil && int(gotGranted) == granted && int(gotWaiting) == waiting {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("advisory locks granted=%d waiting=%d, want granted=%d waiting=%d", gotGranted, gotWaiting, granted, waiting)
+}
+
+func TestEmbeddedMigrationsAreForwardOnly(t *testing.T) {
+	names, err := fs.Glob(migrations.FS, "*.sql")
+	if err != nil {
+		t.Fatalf("list embedded migrations: %v", err)
+	}
+	if len(names) == 0 {
+		t.Fatal("no embedded migrations")
+	}
+	for _, name := range names {
+		data, err := fs.ReadFile(migrations.FS, name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		content := string(data)
+		if !strings.Contains(content, "-- +goose Up") {
+			t.Errorf("%s has no -- +goose Up section", name)
+		}
+		lower := strings.ToLower(content)
+		if strings.Contains(lower, "+goose down") {
+			t.Errorf("%s contains a down migration", name)
+		}
+		if strings.Contains(content, "NO TRANSACTION") {
+			t.Errorf("%s opts out of a per-migration transaction", name)
+		}
 	}
 }
