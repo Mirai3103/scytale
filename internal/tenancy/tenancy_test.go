@@ -542,6 +542,7 @@ var globalTables = map[string]string{
 	"deks":             "key material rows, currently the Instance-wide System DEK",
 	"audit_log":        "the partitioned Audit Log, whose Audit Events may belong to an Instance, Organization or Project; audit_log_YYYY_MM partitions are children of this table and are not listed separately",
 	"users":            "Instance-wide Users, who can hold Memberships in several Organizations",
+	"user_sessions":    "Instance-wide User Sessions belong to a User, not an Organization",
 	"organizations":    "the Organization root table itself",
 }
 

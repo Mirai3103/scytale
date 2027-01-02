@@ -26,6 +26,17 @@ export type InstanceStatusBody = {
     initialized: boolean;
 };
 
+export type LoginBody = {
+    /**
+     * Email address; matched regardless of case and surrounding spaces.
+     */
+    email: string;
+    /**
+     * Password, never trimmed.
+     */
+    password: string;
+};
+
 export type Problem = {
     /**
      * Stable machine-readable error code.
@@ -57,6 +68,75 @@ export type Problem = {
     type: string;
 };
 
+export type UserBody = {
+    /**
+     * Normalized email address.
+     */
+    email: string;
+    /**
+     * User ID.
+     */
+    id: string;
+    /**
+     * Whether the User is an Instance Admin.
+     */
+    is_instance_admin: boolean;
+    /**
+     * Display name.
+     */
+    name: string;
+};
+
+export type LoginData = {
+    body: LoginBody;
+    path?: never;
+    query?: never;
+    url: '/api/v1/auth/login';
+};
+
+export type LoginErrors = {
+    /**
+     * Error
+     */
+    default: Problem;
+};
+
+export type LoginError = LoginErrors[keyof LoginErrors];
+
+export type LoginResponses = {
+    /**
+     * OK
+     */
+    200: UserBody;
+};
+
+export type LoginResponse = LoginResponses[keyof LoginResponses];
+
+export type LogoutData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/auth/logout';
+};
+
+export type LogoutErrors = {
+    /**
+     * Error
+     */
+    default: Problem;
+};
+
+export type LogoutError = LogoutErrors[keyof LogoutErrors];
+
+export type LogoutResponses = {
+    /**
+     * No Content
+     */
+    204: void;
+};
+
+export type LogoutResponse = LogoutResponses[keyof LogoutResponses];
+
 export type GetInstanceStatusData = {
     body?: never;
     path?: never;
@@ -81,6 +161,31 @@ export type GetInstanceStatusResponses = {
 };
 
 export type GetInstanceStatusResponse = GetInstanceStatusResponses[keyof GetInstanceStatusResponses];
+
+export type GetCurrentUserData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/users/me';
+};
+
+export type GetCurrentUserErrors = {
+    /**
+     * Error
+     */
+    default: Problem;
+};
+
+export type GetCurrentUserError = GetCurrentUserErrors[keyof GetCurrentUserErrors];
+
+export type GetCurrentUserResponses = {
+    /**
+     * OK
+     */
+    200: UserBody;
+};
+
+export type GetCurrentUserResponse = GetCurrentUserResponses[keyof GetCurrentUserResponses];
 
 export type GetLivezData = {
     body?: never;

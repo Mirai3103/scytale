@@ -36,7 +36,7 @@ const (
 	ActorMachineIdentity ActorKind = "machine_identity"
 	// ActorServerOperator is a person running a host command.
 	ActorServerOperator ActorKind = "server_operator"
-	// ActorSystem is Scytale acting on its own, such as the partition timer.
+	// ActorSystem is Scytale acting on its own, such as partition maintenance.
 	ActorSystem ActorKind = "system"
 	// ActorUnauthenticated is a caller with no authenticated identity, such as
 	// web setup or a failed login.
@@ -130,7 +130,7 @@ type Snapshot struct {
 // to be faked in tests.
 type Options struct {
 	// Logger receives write failures that cannot fail the caller (failure
-	// events) and timer errors. Nil discards them.
+	// events). Nil discards them.
 	Logger *slog.Logger
 	// RetentionDays is SCYTALE_AUDIT_RETENTION_DAYS: 0 keeps Audit Events
 	// forever; otherwise it is at least 30 (the caller passes validated config).
@@ -148,11 +148,6 @@ type Service struct {
 
 	mu      sync.Mutex
 	pending map[collapseKey]*pendingFailure
-
-	timerMu sync.Mutex
-	started bool
-	cancel  func()
-	done    chan struct{}
 }
 
 // New returns a Service backed by pool.

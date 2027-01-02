@@ -1,10 +1,21 @@
-import type { InstanceStatusBody, Problem } from "../api/generated";
+import type { InstanceStatusBody, Problem, UserBody } from "../api/generated";
 
 /** Mock response body typed from the generated client. */
 export function instanceStatus(overrides: Partial<InstanceStatusBody> = {}): InstanceStatusBody {
   return {
     initialized: false,
     bootstrap_token_required: true,
+    ...overrides,
+  };
+}
+
+/** Mock signed-in User typed from the generated client. */
+export function currentUser(overrides: Partial<UserBody> = {}): UserBody {
+  return {
+    id: "0192f3a4-5b6c-7d8e-9f00-112233445566",
+    name: "Ada Lovelace",
+    email: "ada@example.com",
+    is_instance_admin: true,
     ...overrides,
   };
 }

@@ -9,13 +9,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"path"
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/config"
+	"github.com/Mirai3103/scytale/internal/identity"
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 )
@@ -95,6 +100,23 @@ type Options struct {
 	// bootstrap token under the current configuration.
 	BootstrapTokenRequired bool
 
+	// Sessions answers login, logout and session authentication. It is
+	// required.
+	Sessions Sessions
+
+	// CookieInsecure opts out of the Secure attribute and the __Host- cookie
+	// prefix: scytale_session is used when true. The zero value is secure
+	// (__Host-scytale_session with Secure), so forgetting this option fails
+	// closed.
+	CookieInsecure bool
+
+	// PublicURL is the configured public address of the Instance. Its origin
+	// is trusted for cross-origin protection.
+	PublicURL *url.URL
+
+	// TrustedOrigins are extra origins allowed for cross-origin protection.
+	TrustedOrigins []string
+
 	// UI serves the web single-page application for non-API paths. Nil leaves
 	// non-API paths to the RFC 9457 fallback.
 	UI http.Handler
@@ -103,11 +125,14 @@ type Options struct {
 // API is the complete HTTP surface: health endpoints, versioned operations and
 // the generated OpenAPI specification.
 type API struct {
-	huma       huma.API
-	handler    http.Handler
-	logger     *slog.Logger
-	operations []OperationInfo
-	ui         http.Handler
+	huma           huma.API
+	handler        http.Handler
+	logger         *slog.Logger
+	operations     []OperationInfo
+	ui             http.Handler
+	sessions       Sessions
+	cookieInsecure bool
+	crossOrigin    *http.CrossOriginProtection
 }
 
 // New builds the API and registers every operation.
@@ -115,18 +140,44 @@ func New(opts Options) *API {
 	if opts.Instance == nil {
 		panic("httpapi: Options.Instance is required")
 	}
+	if opts.Sessions == nil {
+		panic("httpapi: Options.Sessions is required")
+	}
 	if opts.Health == nil {
 		opts.Health = NewHealth(nil)
 	}
+	protection := http.NewCrossOriginProtection()
+	if opts.PublicURL != nil {
+		publicURL := *opts.PublicURL
+		if err := config.CanonicalizeURL(&publicURL); err != nil {
+			panic("httpapi: invalid PublicURL origin")
+		}
+		if err := protection.AddTrustedOrigin(publicURL.Scheme + "://" + publicURL.Host); err != nil {
+			panic("httpapi: invalid PublicURL origin")
+		}
+	}
+	for _, rawOrigin := range opts.TrustedOrigins {
+		origin, err := config.CanonicalOrigin(rawOrigin)
+		if err != nil {
+			panic("httpapi: invalid trusted origin")
+		}
+		if err := protection.AddTrustedOrigin(origin); err != nil {
+			panic("httpapi: invalid trusted origin")
+		}
+	}
 	mux := http.NewServeMux()
 	api := &API{
-		huma:   humago.New(mux, apiConfig()),
-		logger: opts.Logger,
-		ui:     opts.UI,
+		huma:           humago.New(mux, apiConfig()),
+		logger:         opts.Logger,
+		ui:             opts.UI,
+		sessions:       opts.Sessions,
+		cookieInsecure: opts.CookieInsecure,
+		crossOrigin:    protection,
 	}
 	mux.HandleFunc("/", api.fallback)
 	registerHealth(api, opts.Health)
 	registerInstanceStatus(api, opts.Instance, opts.BootstrapTokenRequired)
+	registerAuth(api)
 
 	routes := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// ServeMux redirects non-canonical paths with an HTML page that repeats
@@ -137,7 +188,7 @@ func New(opts Options) *API {
 		}
 		mux.ServeHTTP(w, r)
 	})
-	api.handler = api.withRequestObservability(routes)
+	api.handler = api.withRequestObservability(api.withCrossOriginProtection(api.withAuthentication(routes)))
 	return api
 }
 
@@ -153,9 +204,106 @@ func (a *API) OpenAPI() *huma.OpenAPI {
 
 type requestIDKey struct{}
 
+type requestInfoKey struct{}
+
 func requestIDFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(requestIDKey{}).(string)
 	return id
+}
+
+// requestInfoFromContext returns the request metadata recorded on Audit
+// Events. ClientIP is the TCP peer address until trusted proxies are added.
+func requestInfoFromContext(ctx context.Context) identity.RequestInfo {
+	info, _ := ctx.Value(requestInfoKey{}).(identity.RequestInfo)
+	return info
+}
+
+// clientIPFromRemoteAddr extracts the TCP peer address from a RemoteAddr
+// host:port pair. An unparseable address becomes empty rather than a value.
+func clientIPFromRemoteAddr(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return ""
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return ""
+	}
+	return addr.String()
+}
+
+// withCrossOriginProtection rejects cross-origin unsafe methods, including
+// login and logout, with the standard RFC 9457 problem. The public URL origin
+// and SCYTALE_TRUSTED_ORIGINS are trusted; everything else is refused.
+func (a *API) withCrossOriginProtection(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := a.crossOrigin.Check(r); err != nil {
+			problem := problemFor(http.StatusForbidden, CodeForbidden, "The request origin is not allowed.")
+			problem.RequestID = requestIDFromContext(r.Context())
+			writeProblem(w, problem)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// operationFor returns the registered operation matching method and path.
+// HTTP HEAD reaches the ServeMux through the GET pattern, so a HEAD request
+// without an explicit HEAD operation resolves the GET operation and gets its
+// authentication mode.
+func (a *API) operationFor(method, requestPath string) (OperationInfo, bool) {
+	for _, info := range a.operations {
+		if info.Method == method && pathMatches(info.Path, requestPath) {
+			return info, true
+		}
+	}
+	if method == http.MethodHead {
+		for _, info := range a.operations {
+			if info.Method == http.MethodGet && pathMatches(info.Path, requestPath) {
+				return info, true
+			}
+		}
+	}
+	return OperationInfo{}, false
+}
+
+// withAuthentication authenticates operations that are not public before
+// their handler runs. Only the web Session cookie authenticates a User; a
+// session token presented as Authorization: Bearer is never accepted.
+func (a *API) withAuthentication(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info, ok := a.operationFor(r.Method, r.URL.Path)
+		if !ok || info.Auth == AuthPublic {
+			next.ServeHTTP(w, r)
+			return
+		}
+		cookie, err := r.Cookie(a.sessionCookieName())
+		if err != nil || cookie.Value == "" {
+			a.writeAuthProblem(w, r, identity.ErrSessionInvalid)
+			return
+		}
+		session, err := a.sessions.Authenticate(r.Context(), cookie.Value)
+		if err != nil {
+			a.writeAuthProblem(w, r, err)
+			return
+		}
+		ctx := context.WithValue(r.Context(), sessionKey{}, session)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// writeAuthProblem maps an authentication error through the same domain-error
+// mapping as operations, so 401 responses look identical everywhere.
+func (a *API) writeAuthProblem(w http.ResponseWriter, r *http.Request, err error) {
+	mapped := a.mapError(r.Context(), err)
+	var problem *Problem
+	if errors.As(mapped, &problem) {
+		writeProblem(w, problem)
+		return
+	}
+	problem = newProblem(http.StatusInternalServerError)
+	problem.RequestID = requestIDFromContext(r.Context())
+	writeProblem(w, problem)
 }
 
 func (a *API) withRequestObservability(next http.Handler) http.Handler {
@@ -163,6 +311,11 @@ func (a *API) withRequestObservability(next http.Handler) http.Handler {
 		start := time.Now()
 		id := newRequestID()
 		ctx := context.WithValue(r.Context(), requestIDKey{}, id)
+		ctx = context.WithValue(ctx, requestInfoKey{}, identity.RequestInfo{
+			RequestID: id,
+			ClientIP:  clientIPFromRemoteAddr(r.RemoteAddr),
+			UserAgent: r.UserAgent(),
+		})
 		recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		recorder.Header().Set(requestIDHeader, id)
 		recorder.Header().Set("X-Content-Type-Options", "nosniff")

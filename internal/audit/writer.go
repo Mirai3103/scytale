@@ -16,13 +16,9 @@ import (
 )
 
 const (
-	// tickInterval is how often the in-process timer runs Tick: it writes
-	// failure summaries whose minute ended and maintains partitions under the
-	// partition advisory lock. Tests call Tick directly instead of waiting.
-	tickInterval = time.Minute
 	// summaryWriteTimeout bounds a summary write triggered opportunistically
-	// (a later-minute failure or a timer tick) so a cancelled or slow caller
-	// context cannot lose or hang the summary.
+	// (a later-minute failure or a server maintenance tick) so a cancelled or
+	// slow caller context cannot lose or hang the summary.
 	summaryWriteTimeout = 5 * time.Second
 )
 
@@ -115,9 +111,10 @@ func (s *Service) WriteFailure(ctx context.Context, event Event) error {
 }
 
 // Tick flushes failure summaries whose minute has ended and runs partition
-// maintenance under the partition advisory lock. The timer calls Tick every
-// tickInterval; tests call it directly with a fake clock. Summary write
-// failures are logged and do not stop partition maintenance.
+// maintenance under the partition advisory lock. The server's single
+// maintenance timer calls Tick and its other tasks under one advisory lock;
+// tests call Tick directly with a fake clock. Summary write failures are
+// logged and do not stop partition maintenance.
 func (s *Service) Tick(ctx context.Context) error {
 	now := s.now().UTC()
 	flushCtx, cancel := summaryContext(ctx)
@@ -126,60 +123,11 @@ func (s *Service) Tick(ctx context.Context) error {
 	return s.maintainPartitions(ctx, now)
 }
 
-// Start launches the in-process timer. It is safe to call on a Service that
-// is already started.
-func (s *Service) Start() {
-	s.timerMu.Lock()
-	defer s.timerMu.Unlock()
-	if s.started {
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	s.cancel = cancel
-	s.done = done
-	s.started = true
-	go s.runTimer(ctx, done)
-}
-
-// Shutdown stops the timer, waits for an in-flight tick to stop, and writes
-// every pending failure summary (the counts held in replica memory) using ctx
-// as the bound. Write errors are logged.
+// Shutdown writes every pending failure summary (the counts held in replica
+// memory) using ctx as the bound. Write errors are logged. The server calls it
+// after stopping its maintenance timer and before closing the pool.
 func (s *Service) Shutdown(ctx context.Context) {
-	s.stopTimer()
 	s.flushPending(ctx, s.now().UTC(), true)
-}
-
-func (s *Service) runTimer(ctx context.Context, done chan struct{}) {
-	defer close(done)
-	ticker := time.NewTicker(tickInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := s.Tick(ctx); err != nil && ctx.Err() == nil {
-				s.logger.ErrorContext(ctx, "audit timer tick failed", slog.String("error", err.Error()))
-			}
-		}
-	}
-}
-
-func (s *Service) stopTimer() {
-	s.timerMu.Lock()
-	if !s.started {
-		s.timerMu.Unlock()
-		return
-	}
-	cancel := s.cancel
-	done := s.done
-	s.cancel = nil
-	s.done = nil
-	s.started = false
-	s.timerMu.Unlock()
-	cancel()
-	<-done
 }
 
 // pendingFailure is the in-memory bucket for one collapse key's current UTC

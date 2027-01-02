@@ -14,6 +14,7 @@ import (
 
 func TestGeneratedClientReadsInstanceStatus(t *testing.T) {
 	api := httpapi.New(httpapi.Options{
+		Sessions:               staticSessions{},
 		Logger:                 discardLogger(),
 		Instance:               staticInstanceState{initialized: true},
 		BootstrapTokenRequired: true,

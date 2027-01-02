@@ -92,3 +92,13 @@ type User struct {
 	IsInstanceAdmin bool
 	CreatedAt       pgtype.Timestamptz
 }
+
+type UserSession struct {
+	ID         pgtype.UUID
+	UserID     pgtype.UUID
+	TokenHash  []byte
+	ClientType string
+	CreatedAt  pgtype.Timestamptz
+	LastSeenAt pgtype.Timestamptz
+	ExpiresAt  pgtype.Timestamptz
+}

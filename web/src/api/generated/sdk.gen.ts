@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { GetInstanceStatusData, GetInstanceStatusErrors, GetInstanceStatusResponses, GetLivezData, GetLivezErrors, GetLivezResponses, GetReadyzData, GetReadyzErrors, GetReadyzResponses } from './types.gen';
+import type { GetCurrentUserData, GetCurrentUserErrors, GetCurrentUserResponses, GetInstanceStatusData, GetInstanceStatusErrors, GetInstanceStatusResponses, GetLivezData, GetLivezErrors, GetLivezResponses, GetReadyzData, GetReadyzErrors, GetReadyzResponses, LoginData, LoginErrors, LoginResponses, LogoutData, LogoutErrors, LogoutResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -19,9 +19,47 @@ export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends 
 };
 
 /**
+ * Sign in with email and password and start a web User Session
+ */
+export const login = <ThrowOnError extends boolean = false>(options: Options<LoginData, ThrowOnError>): RequestResult<LoginResponses, LoginErrors, ThrowOnError> => (options.client ?? client).post<LoginResponses, LoginErrors, ThrowOnError>({
+    url: '/api/v1/auth/login',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * End the current User Session
+ */
+export const logout = <ThrowOnError extends boolean = false>(options?: Options<LogoutData, ThrowOnError>): RequestResult<LogoutResponses, LogoutErrors, ThrowOnError> => (options?.client ?? client).post<LogoutResponses, LogoutErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: '__Host-scytale_session',
+            type: 'apiKey'
+        }],
+    url: '/api/v1/auth/logout',
+    ...options
+});
+
+/**
  * Read whether the Instance is initialized and whether browser setup requires a bootstrap token
  */
 export const getInstanceStatus = <ThrowOnError extends boolean = false>(options?: Options<GetInstanceStatusData, ThrowOnError>): RequestResult<GetInstanceStatusResponses, GetInstanceStatusErrors, ThrowOnError> => (options?.client ?? client).get<GetInstanceStatusResponses, GetInstanceStatusErrors, ThrowOnError>({ url: '/api/v1/instance/status', ...options });
+
+/**
+ * Read the signed-in User's own ID, name, email and Instance Admin flag
+ */
+export const getCurrentUser = <ThrowOnError extends boolean = false>(options?: Options<GetCurrentUserData, ThrowOnError>): RequestResult<GetCurrentUserResponses, GetCurrentUserErrors, ThrowOnError> => (options?.client ?? client).get<GetCurrentUserResponses, GetCurrentUserErrors, ThrowOnError>({
+    security: [{
+            in: 'cookie',
+            name: '__Host-scytale_session',
+            type: 'apiKey'
+        }],
+    url: '/api/v1/users/me',
+    ...options
+});
 
 /**
  * Report that the process is alive

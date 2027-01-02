@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Mirai3103/scytale/internal/audit"
 	"github.com/Mirai3103/scytale/internal/identity/internal/db"
@@ -28,23 +29,54 @@ var ErrInstanceStateMissing = errors.New("instance state is missing")
 type Options struct {
 	Audit   *audit.Service
 	Tenancy *tenancy.Service
+	// Now returns the current time for session expiry and activity. Nil uses
+	// time.Now.
+	Now func() time.Time
+	// WebSessionIdleTTL and WebSessionMaxTTL bound a web User Session. Zero
+	// uses the spec defaults (7 idle days and 30 days in total). The service
+	// refreshes last_seen_at at most every 5 minutes and at most half the idle
+	// TTL, clamps a sub-second max TTL to one second, and caps the cookie
+	// Max-Age at math.MaxInt32 seconds.
+	WebSessionIdleTTL time.Duration
+	WebSessionMaxTTL  time.Duration
 }
 
 // Service is the public interface of the identity module.
 type Service struct {
-	pool    *pgxpool.Pool
-	queries *db.Queries
-	audit   *audit.Service
-	tenancy *tenancy.Service
+	pool              *pgxpool.Pool
+	queries           *db.Queries
+	audit             *audit.Service
+	tenancy           *tenancy.Service
+	now               func() time.Time
+	webSessionIdleTTL time.Duration
+	webSessionMaxTTL  time.Duration
 }
 
 // New returns a Service backed by pool.
 func New(pool *pgxpool.Pool, opts Options) *Service {
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	idleTTL := opts.WebSessionIdleTTL
+	if idleTTL <= 0 {
+		idleTTL = defaultWebSessionIdleTTL
+	}
+	maxTTL := opts.WebSessionMaxTTL
+	if maxTTL <= 0 {
+		maxTTL = defaultWebSessionMaxTTL
+	}
+	if maxTTL < time.Second {
+		maxTTL = time.Second
+	}
 	return &Service{
-		pool:    pool,
-		queries: db.New(pool),
-		audit:   opts.Audit,
-		tenancy: opts.Tenancy,
+		pool:              pool,
+		queries:           db.New(pool),
+		audit:             opts.Audit,
+		tenancy:           opts.Tenancy,
+		now:               now,
+		webSessionIdleTTL: idleTTL,
+		webSessionMaxTTL:  maxTTL,
 	}
 }
 

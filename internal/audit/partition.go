@@ -68,7 +68,7 @@ func (m month) before(other month) bool {
 }
 
 // parsePartitionName reverse-maps audit_log_YYYY_MM. Any other relation name
-// under the parent is not managed by the partition timer and is never dropped.
+// under the parent is not managed by partition maintenance and is never dropped.
 func parsePartitionName(name string) (month, bool) {
 	rest, ok := strings.CutPrefix(name, partitionNamePrefix)
 	if !ok {
