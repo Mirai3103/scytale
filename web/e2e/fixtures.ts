@@ -108,6 +108,7 @@ async function startServer(databaseURL: string): Promise<ScytaleServer> {
     env: {
       ...process.env,
       SCYTALE_DATABASE_URL: databaseURL,
+      SCYTALE_ROOT_KEY: crypto.randomBytes(32).toString("base64"),
       SCYTALE_PUBLIC_URL: "https://scytale.example.com",
       SCYTALE_LISTEN_ADDR: "127.0.0.1:0",
       SCYTALE_LOG_LEVEL: "info",

@@ -2,6 +2,7 @@ package testleak_test
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net/url"
 	"strings"
@@ -59,4 +60,24 @@ func TestCheckerCheckAllAcceptsCleanText(t *testing.T) {
 	markers := testleak.NewMarkers(t)
 	checker := testleak.NewChecker(markers)
 	checker.CheckAll(t, "probe", "clean", "also clean", "still clean")
+}
+
+func TestCheckerFindsKeyMaterialEncodings(t *testing.T) {
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	for kind, raw := range map[string][]byte{"root key": markers.RootKey, "system DEK": markers.DEK} {
+		samples := map[string]string{
+			"raw":           string(raw),
+			"hex":           hex.EncodeToString(raw),
+			"hex upper":     strings.ToUpper(hex.EncodeToString(raw)),
+			"base64":        base64.StdEncoding.EncodeToString(raw),
+			"base64 URL":    base64.RawURLEncoding.EncodeToString(raw),
+			"base64 prefix": base64.StdEncoding.EncodeToString(append([]byte("user:"), raw...)),
+		}
+		for name, sample := range samples {
+			if hit := checker.Find("prefix " + sample + " suffix"); hit == "" {
+				t.Errorf("Find() did not detect %s %s", kind, name)
+			}
+		}
+	}
 }

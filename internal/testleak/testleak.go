@@ -14,12 +14,17 @@ import (
 	"testing"
 )
 
-// Markers are the secret values one test plants as a password, a token and a
-// key. Each is unique to the test that created it.
+// Markers are the secret values one test plants as a password, a token, a key
+// and key material: a Root Key and a System DEK. Each is unique to the test
+// that created it.
 type Markers struct {
 	Password string
 	Token    string
 	Key      string
+	// RootKey is 32 raw Root Key bytes.
+	RootKey []byte
+	// DEK is 32 raw System DEK bytes.
+	DEK []byte
 }
 
 // NewMarkers returns freshly randomized markers. The password contains
@@ -31,15 +36,31 @@ func NewMarkers(t *testing.T) Markers {
 		Password: "pw-" + randomHex(t, 12) + " /+=",
 		Token:    "tok-" + randomHex(t, 16),
 		Key:      "key-" + randomHex(t, 16),
+		RootKey:  randomBytes(t, 32),
+		DEK:      randomBytes(t, 32),
 	}
 }
 
-// labeled returns each marker with the name used in failure messages.
+// labeled returns each text marker with the name used in failure messages.
 func (m Markers) labeled() []struct{ kind, value string } {
 	return []struct{ kind, value string }{
 		{"password", m.Password},
 		{"token", m.Token},
 		{"key", m.Key},
+	}
+}
+
+// labeledKeyMaterial returns each binary key material marker.
+func (m Markers) labeledKeyMaterial() []struct {
+	kind  string
+	value []byte
+} {
+	return []struct {
+		kind  string
+		value []byte
+	}{
+		{"root key", m.RootKey},
+		{"system DEK", m.DEK},
 	}
 }
 
@@ -69,6 +90,17 @@ func NewChecker(markers Markers) *Checker {
 		checker.markers = append(checker.markers, marker{kind: item.kind, raw: item.value})
 		checker.add(item.kind, "raw", item.value)
 		for _, fragment := range base64Fragments(item.value) {
+			checker.add(item.kind, fragment.encoding, fragment.text)
+		}
+	}
+	for _, item := range markers.labeledKeyMaterial() {
+		raw := string(item.value)
+		checker.markers = append(checker.markers, marker{kind: item.kind, raw: raw})
+		checker.add(item.kind, "raw", raw)
+		hexValue := hex.EncodeToString(item.value)
+		checker.add(item.kind, "hex", hexValue)
+		checker.add(item.kind, "hex upper", strings.ToUpper(hexValue))
+		for _, fragment := range base64Fragments(raw) {
 			checker.add(item.kind, fragment.encoding, fragment.text)
 		}
 	}
@@ -233,11 +265,16 @@ func hexValue(c byte) byte {
 
 func randomHex(t *testing.T, size int) string {
 	t.Helper()
+	return hex.EncodeToString(randomBytes(t, size))
+}
+
+func randomBytes(t *testing.T, size int) []byte {
+	t.Helper()
 	buf := make([]byte, size)
 	if _, err := rand.Read(buf); err != nil {
 		t.Fatalf("generate leak marker: %v", err)
 	}
-	return hex.EncodeToString(buf)
+	return buf
 }
 
 // String makes accidental formatting of Markers show no values.

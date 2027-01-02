@@ -8,3 +8,11 @@ sql:
         package: db
         out: internal/identity/internal/db
         sql_package: pgx/v5
+  - engine: postgresql
+    schema: internal/postgres/migrations
+    queries: internal/keyring/internal/queries
+    gen:
+      go:
+        package: db
+        out: internal/keyring/internal/db
+        sql_package: pgx/v5

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,11 +27,19 @@ import (
 
 	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/httpapi"
+	"github.com/Mirai3103/scytale/internal/keyring"
 	"github.com/Mirai3103/scytale/internal/logging"
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/testdb"
+	"github.com/Mirai3103/scytale/internal/testleak"
 	"github.com/Mirai3103/scytale/web"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	testRootKeyHex  = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	otherRootKeyHex = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
 )
 
 type lockedBuffer struct {
@@ -53,6 +63,7 @@ func testConfig(t *testing.T, databaseURL, listenAddr string) config.Config {
 	t.Helper()
 	cfg, _, err := config.ParseServer([]string{
 		"SCYTALE_DATABASE_URL=" + databaseURL,
+		"SCYTALE_ROOT_KEY=" + testRootKeyHex,
 		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 		"SCYTALE_LISTEN_ADDR=" + listenAddr,
 		"SCYTALE_LOG_LEVEL=info",
@@ -199,6 +210,9 @@ func TestApplyStartupWithAutoMigrateOffRefusesOldSchema(t *testing.T) {
 	err = applyStartup(ctx, cfg, postgres.DevelopmentRelease(), pool, func(context.Context, *pgxpool.Pool) error {
 		t.Error("migrate called with auto-migrate off")
 		return nil
+	}, func(context.Context) error {
+		t.Error("ensure System DEK called with auto-migrate off on an old schema")
+		return nil
 	})
 	if err == nil {
 		t.Fatal("applyStartup() error = nil, want old schema error")
@@ -220,7 +234,7 @@ func TestRunLogsWarningsBeforeConfigurationError(t *testing.T) {
 	t.Setenv("SCYTALE_MIGRATE_DATABASE_URL", marker)
 
 	var out bytes.Buffer
-	code := run(nil, &out)
+	code := run(nil, &out, &out)
 	if code != 1 {
 		t.Fatalf("run() = %d, want 1", code)
 	}
@@ -266,7 +280,7 @@ func TestRunLogsWarningsBeforeConfigurationError(t *testing.T) {
 func TestRunRejectsUnknownCommand(t *testing.T) {
 	const unknown = "bogus-subcommand"
 	var out bytes.Buffer
-	code := run([]string{unknown}, &out)
+	code := run([]string{unknown}, &out, &out)
 	if code != 2 {
 		t.Fatalf("run() = %d for unknown command, want 2", code)
 	}
@@ -566,7 +580,15 @@ func buildServerVersion(t *testing.T, version string) string {
 // without waiting for readiness.
 func launchServer(t *testing.T, bin string) *runningServer {
 	t.Helper()
+	return launchServerWithEnv(t, bin, nil)
+}
+
+// launchServerWithEnv is launchServer with an explicit process environment, or
+// the current one when env is nil.
+func launchServerWithEnv(t *testing.T, bin string, env []string) *runningServer {
+	t.Helper()
 	cmd := exec.Command(bin)
+	cmd.Env = env
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatalf("stderr pipe: %v", err)
@@ -736,8 +758,10 @@ func databaseBeforeSchemaRelease(t *testing.T) string {
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatalf("migrate database: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `DROP TABLE schema_release`); err != nil {
-		t.Fatalf("drop schema_release: %v", err)
+	for _, table := range []string{"schema_release", "deks"} {
+		if _, err := pool.Exec(ctx, `DROP TABLE `+table); err != nil {
+			t.Fatalf("drop %s: %v", table, err)
+		}
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM goose_db_version WHERE version_id >= 3`); err != nil {
 		t.Fatalf("remove migration 3 and later records: %v", err)
@@ -769,6 +793,7 @@ func TestBinaryStartsServesHealthAndValidatesConfiguration(t *testing.T) {
 	t.Run("starts, migrates and reports health", func(t *testing.T) {
 		databaseURL := testdb.EmptyURL(t)
 		t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+		t.Setenv("SCYTALE_ROOT_KEY", testRootKeyHex)
 		t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
 		t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
 
@@ -821,6 +846,7 @@ func TestBinaryStartsServesHealthAndValidatesConfiguration(t *testing.T) {
 	t.Run("reports every configuration problem without values", func(t *testing.T) {
 		const marker = "CONFIG-SECRET-MARKER"
 		t.Setenv("SCYTALE_DATABASE_URL", "not-a-url-"+marker)
+		t.Setenv("SCYTALE_ROOT_KEY", testRootKeyHex)
 		t.Setenv("SCYTALE_PUBLIC_URL", "http://example.com/"+marker)
 		t.Setenv("SCYTALE_LISTEN_ADDR", "")
 		cmd := exec.Command(bin)
@@ -856,6 +882,7 @@ func TestBinaryInstanceStatusFollowsStoredStateAndConfiguration(t *testing.T) {
 	bin := buildServer(t)
 	databaseURL := testdb.URL(t)
 	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_ROOT_KEY", testRootKeyHex)
 	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
 
 	type statusBody struct {
@@ -946,6 +973,7 @@ func TestBinaryStopsGracefullyOnSIGTERM(t *testing.T) {
 	bin := buildServer(t)
 	databaseURL := testdb.EmptyURL(t)
 	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_ROOT_KEY", testRootKeyHex)
 	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
 	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
 
@@ -1002,6 +1030,7 @@ func TestBinaryRefusesOldSchemaWhenAutoMigrateOff(t *testing.T) {
 	databaseURL := testdb.EmptyURL(t)
 	code, _, stderr := runBinary(t, bin, nil, cleanEnv(
 		"SCYTALE_DATABASE_URL="+databaseURL,
+		"SCYTALE_ROOT_KEY="+testRootKeyHex,
 		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 		"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 		"SCYTALE_AUTO_MIGRATE=false",
@@ -1035,6 +1064,7 @@ func TestBinaryAutoMigratesOldSchema(t *testing.T) {
 	bin := buildServer(t)
 	databaseURL := databaseBeforeSchemaRelease(t)
 	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_ROOT_KEY", testRootKeyHex)
 	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
 	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
 
@@ -1062,6 +1092,7 @@ func TestBinaryRefusesSchemaTooNew(t *testing.T) {
 			}
 			code, _, stderr := runBinary(t, bin, nil, cleanEnv(
 				"SCYTALE_DATABASE_URL="+databaseURL,
+				"SCYTALE_ROOT_KEY="+testRootKeyHex,
 				"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 				"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 				"SCYTALE_AUTO_MIGRATE="+autoMigrate,
@@ -1093,6 +1124,7 @@ func TestBinaryRefusesSchemaRequiringNewerRelease(t *testing.T) {
 			databaseURL := testdb.URL(t)
 			code, _, stderr := runBinary(t, oldBin, nil, cleanEnv(
 				"SCYTALE_DATABASE_URL="+databaseURL,
+				"SCYTALE_ROOT_KEY="+testRootKeyHex,
 				"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 				"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 				"SCYTALE_AUTO_MIGRATE="+autoMigrate,
@@ -1127,6 +1159,7 @@ func TestBinaryDevBuildCountsAsNewestRelease(t *testing.T) {
 
 	code, _, stderr := runBinary(t, oldBin, nil, cleanEnv(
 		"SCYTALE_DATABASE_URL="+databaseURL,
+		"SCYTALE_ROOT_KEY="+testRootKeyHex,
 		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 		"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 	))
@@ -1135,6 +1168,7 @@ func TestBinaryDevBuildCountsAsNewestRelease(t *testing.T) {
 	}
 
 	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_ROOT_KEY", testRootKeyHex)
 	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
 	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
 	srv := startServer(t, devBin)
@@ -1155,6 +1189,7 @@ func TestBinaryCompatibleAheadSchemaServesReleasedBuild(t *testing.T) {
 	}
 
 	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_ROOT_KEY", testRootKeyHex)
 	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
 	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
 
@@ -1184,6 +1219,7 @@ func TestBinaryRefusesNewerReleaseWhenSchemaAhead(t *testing.T) {
 			addTrackedFutureMigration(t, pool, "1.1.0")
 			code, _, stderr := runBinary(t, bin, nil, cleanEnv(
 				"SCYTALE_DATABASE_URL="+databaseURL,
+				"SCYTALE_ROOT_KEY="+testRootKeyHex,
 				"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 				"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 				"SCYTALE_AUTO_MIGRATE="+autoMigrate,
@@ -1216,6 +1252,7 @@ func TestBinaryRefusesUnverifiableSchemaAhead(t *testing.T) {
 				}
 				code, _, stderr := runBinary(t, releasedBin, nil, cleanEnv(
 					"SCYTALE_DATABASE_URL="+databaseURL,
+					"SCYTALE_ROOT_KEY="+testRootKeyHex,
 					"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 					"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 					"SCYTALE_AUTO_MIGRATE="+autoMigrate,
@@ -1236,6 +1273,7 @@ func TestBinaryRefusesUnverifiableSchemaAhead(t *testing.T) {
 		addTrackedFutureMigration(t, pool, "0.1.0")
 		code, _, stderr := runBinary(t, devBin, nil, cleanEnv(
 			"SCYTALE_DATABASE_URL="+databaseURL,
+			"SCYTALE_ROOT_KEY="+testRootKeyHex,
 			"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 			"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 		))
@@ -1259,6 +1297,7 @@ func TestBinaryRefusesMissingSchemaReleaseTable(t *testing.T) {
 			}
 			code, _, stderr := runBinary(t, bin, nil, cleanEnv(
 				"SCYTALE_DATABASE_URL="+databaseURL,
+				"SCYTALE_ROOT_KEY="+testRootKeyHex,
 				"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 				"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 				"SCYTALE_AUTO_MIGRATE="+autoMigrate,
@@ -1317,6 +1356,7 @@ func TestBinaryReplicasStartingTogetherWaitLiveNotReadyThenBothReady(t *testing.
 	defer unlock()
 
 	t.Setenv("SCYTALE_DATABASE_URL", databaseURL)
+	t.Setenv("SCYTALE_ROOT_KEY", testRootKeyHex)
 	t.Setenv("SCYTALE_PUBLIC_URL", "https://scytale.example.com")
 	t.Setenv("SCYTALE_LISTEN_ADDR", "127.0.0.1:0")
 
@@ -1364,6 +1404,7 @@ func TestBinaryFailingMigrationExitsWithErrorAndRollsBack(t *testing.T) {
 
 	code, _, stderr := runBinary(t, bin, nil, cleanEnv(
 		"SCYTALE_DATABASE_URL="+databaseURL,
+		"SCYTALE_ROOT_KEY="+testRootKeyHex,
 		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
 		"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
 	))
@@ -1592,4 +1633,439 @@ func TestBinaryMigrateCommand(t *testing.T) {
 			t.Errorf("logs = %s, want a JSON unexpected arguments error", stderr)
 		}
 	})
+}
+
+func TestBinaryGenerateRootKey(t *testing.T) {
+	bin := buildServer(t)
+
+	generate := func(t *testing.T, env []string) string {
+		t.Helper()
+		code, stdout, stderr := runBinary(t, bin, []string{"generate-root-key"}, env)
+		if code != 0 {
+			t.Fatalf("generate-root-key exit = %d, want 0; stderr: %s", code, stderr)
+		}
+		if stderr != "" {
+			t.Errorf("generate-root-key stderr = %q, want empty", stderr)
+		}
+		if !strings.HasSuffix(stdout, "\n") || strings.Count(stdout, "\n") != 1 {
+			t.Fatalf("stdout = %q, want exactly one key line", stdout)
+		}
+		return strings.TrimSuffix(stdout, "\n")
+	}
+
+	t.Run("prints only a valid key and reads no configuration", func(t *testing.T) {
+		key := generate(t, cleanEnv(
+			"SCYTALE_DATABASE_URL=not-a-database-url",
+			"SCYTALE_PUBLIC_URL=not-a-public-url",
+			"SCYTALE_ROOT_KEY=not-a-key",
+			"SCYTALE_TYPO=whatever",
+		))
+		raw, err := base64.StdEncoding.DecodeString(key)
+		if err != nil {
+			t.Fatalf("generated key is not standard base64: %v", err)
+		}
+		if len(raw) != 32 {
+			t.Fatalf("decoded key length = %d, want 32", len(raw))
+		}
+		if encoded := base64.StdEncoding.EncodeToString(raw); encoded != key {
+			t.Errorf("generated key is not canonical padded base64")
+		}
+
+		const (
+			databaseURL = "postgres://scytale:postgres@localhost:5432/scytale?sslmode=disable" //nolint:gosec // test fixture, not a real credential
+			publicURL   = "https://scytale.example.com"
+		)
+		cfg, warnings, err := config.ParseServer([]string{
+			"SCYTALE_DATABASE_URL=" + databaseURL,
+			"SCYTALE_PUBLIC_URL=" + publicURL,
+			"SCYTALE_ROOT_KEY=" + key,
+		}, os.ReadFile)
+		if err != nil || len(warnings) != 0 {
+			t.Fatalf("ParseServer(SCYTALE_ROOT_KEY) = %v, %v", warnings, err)
+		}
+		if !bytes.Equal([]byte(cfg.RootKey.Reveal()), raw) {
+			t.Error("SCYTALE_ROOT_KEY did not decode to the generated bytes")
+		}
+
+		path := filepath.Join(t.TempDir(), "root-key")
+		if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, warnings, err = config.ParseServer([]string{
+			"SCYTALE_DATABASE_URL=" + databaseURL,
+			"SCYTALE_PUBLIC_URL=" + publicURL,
+			"SCYTALE_ROOT_KEY_FILE=" + path,
+		}, os.ReadFile)
+		if err != nil || len(warnings) != 0 {
+			t.Fatalf("ParseServer(SCYTALE_ROOT_KEY_FILE) = %v, %v", warnings, err)
+		}
+		if !bytes.Equal([]byte(cfg.RootKey.Reveal()), raw) {
+			t.Error("SCYTALE_ROOT_KEY_FILE did not decode to the generated bytes")
+		}
+	})
+
+	t.Run("needs no database and stores nothing", func(t *testing.T) {
+		databaseURL := testdb.EmptyURL(t)
+		key := generate(t, cleanEnv(
+			"SCYTALE_DATABASE_URL="+databaseURL,
+			"SCYTALE_PUBLIC_URL=not-a-public-url",
+		))
+		if _, err := base64.StdEncoding.DecodeString(key); err != nil {
+			t.Fatalf("generated key is not base64: %v", err)
+		}
+		pool := openAdminPool(t, databaseURL)
+		var hasSchema bool
+		if err := pool.QueryRow(context.Background(), `SELECT to_regclass('public.goose_db_version') IS NOT NULL OR to_regclass('public.deks') IS NOT NULL`).Scan(&hasSchema); err != nil {
+			t.Fatalf("check database objects: %v", err)
+		}
+		if hasSchema {
+			t.Error("generate-root-key created database objects")
+		}
+	})
+
+	t.Run("rejects extra arguments with exit code 2", func(t *testing.T) {
+		code, stdout, stderr := runBinary(t, bin, []string{"generate-root-key", "extra"}, cleanEnv())
+		if code != 2 {
+			t.Fatalf("generate-root-key extra exit = %d, want 2; stderr: %s", code, stderr)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want empty", stdout)
+		}
+		entries := parseBinaryLogs(t, stderr)
+		if len(entries) != 1 || !strings.Contains(entries[0].Msg, "unexpected arguments for generate-root-key") {
+			t.Errorf("stderr logs = %s, want a JSON unexpected arguments error", stderr)
+		}
+	})
+
+	t.Run("printed key starts the server as environment and as file", func(t *testing.T) {
+		databaseURL := testdb.EmptyURL(t)
+		key := generate(t, cleanEnv())
+		baseEnv := []string{
+			"SCYTALE_DATABASE_URL=" + databaseURL,
+			"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+			"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+		}
+
+		srv := launchServerWithEnv(t, bin, cleanEnv(append(append([]string(nil), baseEnv...), "SCYTALE_ROOT_KEY="+key)...))
+		srv.waitLog(t, "server ready", 15*time.Second)
+		srv.stop()
+
+		pool := openAdminPool(t, databaseURL)
+		var count int
+		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM deks`).Scan(&count); err != nil {
+			t.Fatalf("count deks: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("deks row count = %d, want 1", count)
+		}
+
+		path := filepath.Join(t.TempDir(), "root-key")
+		if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srv = launchServerWithEnv(t, bin, cleanEnv(append(append([]string(nil), baseEnv...), "SCYTALE_ROOT_KEY_FILE="+path)...))
+		srv.waitLog(t, "server ready", 15*time.Second)
+		srv.stop()
+		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM deks`).Scan(&count); err != nil {
+			t.Fatalf("count deks: %v", err)
+		}
+		if count != 1 {
+			t.Errorf("deks row count after file-root-key restart = %d, want 1", count)
+		}
+	})
+}
+
+func TestBinarySystemDEKStartupLifecycle(t *testing.T) {
+	bin := buildServer(t)
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	ctx := context.Background()
+	databaseURL := testdb.EmptyURL(t)
+
+	rootKeyA, err := keyring.NewRootKey(markers.RootKey)
+	if err != nil {
+		t.Fatalf("NewRootKey(A): %v", err)
+	}
+	envFor := func(rootKeyHex string) []string {
+		return cleanEnv(
+			"SCYTALE_DATABASE_URL="+databaseURL,
+			"SCYTALE_ROOT_KEY="+rootKeyHex,
+			"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+			"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+		)
+	}
+	keyA := hex.EncodeToString(markers.RootKey)
+	keyB := hex.EncodeToString(markers.DEK)
+
+	first := launchServerWithEnv(t, bin, envFor(keyA))
+	first.waitLog(t, "server ready", 15*time.Second)
+	first.stop()
+	checker.Check(t, "first start logs", first.logs.String())
+
+	pool := openAdminPool(t, databaseURL)
+	type storedRow struct {
+		id      uuid.UUID
+		purpose string
+		kekID   string
+		version int64
+		wrapped []byte
+	}
+	readOnlyRow := func() storedRow {
+		t.Helper()
+		var row storedRow
+		if err := pool.QueryRow(ctx, `SELECT id, purpose, kek_id, dek_version, wrapped_dek FROM deks`).
+			Scan(&row.id, &row.purpose, &row.kekID, &row.version, &row.wrapped); err != nil {
+			t.Fatalf("read System DEK row: %v", err)
+		}
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM deks`).Scan(&count); err != nil {
+			t.Fatalf("count deks: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("deks row count = %d, want exactly one System DEK", count)
+		}
+		return row
+	}
+	row := readOnlyRow()
+	if row.purpose != keyring.SystemPurpose || row.version != 1 || row.kekID != rootKeyA.KEKID() {
+		t.Fatalf("stored System DEK = purpose %q version %d kek_id %q; want system/1/%q", row.purpose, row.version, row.kekID, rootKeyA.KEKID())
+	}
+	if len(row.wrapped) < 65 {
+		t.Errorf("wrapped System DEK is %d bytes, want at least 65", len(row.wrapped))
+	}
+
+	// Restarting with the same Root Key unwraps the stored DEK and changes nothing.
+	second := launchServerWithEnv(t, bin, envFor(keyA))
+	second.waitLog(t, "server ready", 15*time.Second)
+	second.stop()
+	checker.Check(t, "restart logs", second.logs.String())
+	again := readOnlyRow()
+	if again.id != row.id || !bytes.Equal(again.wrapped, row.wrapped) {
+		t.Error("restart with the same Root Key replaced the System DEK row")
+	}
+
+	// A different Root Key stops startup and names the missing kek_id fingerprint.
+	code, stdout, stderr := runBinary(t, bin, nil, envFor(keyB))
+	if code == 0 {
+		t.Fatalf("server exited 0 with the wrong Root Key; logs: %s", stderr)
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty (all logs on stderr)", stdout)
+	}
+	var startupErr string
+	for _, entry := range parseBinaryLogs(t, stderr) {
+		if entry.Msg == "server ready" {
+			t.Error("server became ready with the wrong Root Key")
+		}
+		if entry.Msg == "server error" {
+			startupErr = entry.Error
+		}
+	}
+	if startupErr == "" {
+		t.Fatalf("no JSON server error log with the wrong Root Key; stderr: %s", stderr)
+	}
+	if !strings.Contains(startupErr, rootKeyA.KEKID()) {
+		t.Errorf("startup error %q does not name missing kek_id %q", startupErr, rootKeyA.KEKID())
+	}
+	if strings.Contains(stderr, "server ready") {
+		t.Error("wrong Root Key logs contain server ready")
+	}
+	checker.CheckAll(t, "wrong Root Key startup output", stderr, startupErr)
+	if strings.Contains(stderr, hex.EncodeToString(row.wrapped)) {
+		t.Error("wrong Root Key output contains the wrapped DEK envelope")
+	}
+	unchanged := readOnlyRow()
+	if unchanged.id != row.id || !bytes.Equal(unchanged.wrapped, row.wrapped) {
+		t.Error("failed startup changed the stored System DEK row")
+	}
+
+	// A DEK row whose kek_id has no held Root Key stops startup and names it.
+	otherRootKey, err := keyring.NewRootKey(bytes.Repeat([]byte{0x5c}, 32))
+	if err != nil {
+		t.Fatalf("NewRootKey(other): %v", err)
+	}
+	otherWrapper, err := keyring.NewLocalKeyWrapper(otherRootKey)
+	if err != nil {
+		t.Fatalf("NewLocalKeyWrapper(other): %v", err)
+	}
+	wrappedOther, err := otherWrapper.WrapDEK(ctx, otherRootKey.KEKID(), "project", 1, bytes.Repeat([]byte{0x66}, 32))
+	if err != nil {
+		t.Fatalf("WrapDEK(other): %v", err)
+	}
+	otherID, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("uuid.NewV7: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO deks (id, purpose, kek_id, dek_version, wrapped_dek) VALUES ($1, 'project', $2, 1, $3)`,
+		otherID, otherRootKey.KEKID(), wrappedOther); err != nil {
+		t.Fatalf("insert other DEK row: %v", err)
+	}
+	code, _, stderr = runBinary(t, bin, nil, envFor(keyA))
+	if code == 0 {
+		t.Fatalf("server exited 0 with a kek_id in use missing from the keyring; logs: %s", stderr)
+	}
+	startupErr = startupErrorMessage(t, stderr)
+	if !strings.Contains(startupErr, otherRootKey.KEKID()) {
+		t.Errorf("startup error %q does not name missing kek_id %q", startupErr, otherRootKey.KEKID())
+	}
+	if strings.Contains(stderr, "server ready") {
+		t.Error("server became ready with a kek_id in use missing from the keyring")
+	}
+	checker.Check(t, "missing kek_id startup output", stderr)
+}
+
+func TestBinaryRejectsMissingOrMalformedRootKey(t *testing.T) {
+	bin := buildServer(t)
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	databaseURL := testdb.EmptyURL(t)
+	keyFile := filepath.Join(t.TempDir(), "root-key")
+	if err := os.WriteFile(keyFile, []byte(hex.EncodeToString(markers.RootKey)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := func(extra ...string) []string {
+		env := []string{
+			"SCYTALE_DATABASE_URL=" + databaseURL,
+			"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+			"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+		}
+		return cleanEnv(append(env, extra...)...)
+	}
+	tests := []struct {
+		name      string
+		env       []string
+		wantParts []string
+	}{
+		{"missing", base(), []string{"SCYTALE_ROOT_KEY", "required"}},
+		{"empty", base("SCYTALE_ROOT_KEY="), []string{"SCYTALE_ROOT_KEY", "required"}},
+		{"wrong length hex", base("SCYTALE_ROOT_KEY=" + hex.EncodeToString(markers.RootKey[:31])), []string{"SCYTALE_ROOT_KEY", "32 bytes"}},
+		{"malformed", base("SCYTALE_ROOT_KEY=not-a-key-" + hex.EncodeToString(markers.RootKey)), []string{"SCYTALE_ROOT_KEY", "32 bytes"}},
+		{"both forms", base("SCYTALE_ROOT_KEY="+hex.EncodeToString(markers.RootKey), "SCYTALE_ROOT_KEY_FILE="+keyFile), []string{"SCYTALE_ROOT_KEY", "not both"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runBinary(t, bin, nil, tc.env)
+			if code != 1 {
+				t.Fatalf("exit = %d, want 1; stderr: %s", code, stderr)
+			}
+			if stdout != "" {
+				t.Errorf("stdout = %q, want empty", stdout)
+			}
+			var configErr string
+			for _, entry := range parseBinaryLogs(t, stderr) {
+				if entry.Msg == "server ready" || entry.Msg == "server starting" {
+					t.Errorf("server started despite invalid Root Key: %s", entry.Msg)
+				}
+				if entry.Msg == "configuration error" {
+					configErr = entry.Error
+				}
+			}
+			if configErr == "" {
+				t.Fatalf("no JSON configuration error; stderr: %s", stderr)
+			}
+			for _, part := range tc.wantParts {
+				if !strings.Contains(configErr, part) {
+					t.Errorf("configuration error %q does not contain %q", configErr, part)
+				}
+			}
+			checker.Check(t, "invalid Root Key output", stderr)
+			pool := openAdminPool(t, databaseURL)
+			var hasSchema bool
+			if err := pool.QueryRow(context.Background(), `SELECT to_regclass('public.goose_db_version') IS NOT NULL OR to_regclass('public.deks') IS NOT NULL`).Scan(&hasSchema); err != nil {
+				t.Fatalf("check database objects: %v", err)
+			}
+			if hasSchema {
+				t.Error("schema was created despite an invalid Root Key")
+			}
+		})
+	}
+}
+
+func TestBinaryReplicasStartingTogetherCreateOneSystemDEK(t *testing.T) {
+	bin := buildServer(t)
+	databaseURL := testdb.EmptyURL(t)
+	env := cleanEnv(
+		"SCYTALE_DATABASE_URL="+databaseURL,
+		"SCYTALE_ROOT_KEY="+testRootKeyHex,
+		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+		"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+	)
+	first := launchServerWithEnv(t, bin, env)
+	second := launchServerWithEnv(t, bin, env)
+	defer first.stop()
+	defer second.stop()
+	first.waitLog(t, "server ready", 15*time.Second)
+	second.waitLog(t, "server ready", 15*time.Second)
+
+	pool := openAdminPool(t, databaseURL)
+	var count int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM deks`).Scan(&count); err != nil {
+		t.Fatalf("count deks: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("deks row count after two replicas started = %d, want 1", count)
+	}
+}
+
+func TestBinaryPlantedKeyMaterialNeverAppearsInLogsOrResponses(t *testing.T) {
+	bin := buildServer(t)
+	markers := testleak.NewMarkers(t)
+	checker := testleak.NewChecker(markers)
+	ctx := context.Background()
+	databaseURL := testdb.URL(t)
+	pool := openAdminPool(t, databaseURL)
+
+	rootKey, err := keyring.NewRootKey(markers.RootKey)
+	if err != nil {
+		t.Fatalf("NewRootKey: %v", err)
+	}
+	wrapper, err := keyring.NewLocalKeyWrapper(rootKey)
+	if err != nil {
+		t.Fatalf("NewLocalKeyWrapper: %v", err)
+	}
+	wrapped, err := wrapper.WrapDEK(ctx, rootKey.KEKID(), keyring.SystemPurpose, 1, markers.DEK)
+	if err != nil {
+		t.Fatalf("WrapDEK: %v", err)
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		t.Fatalf("uuid.NewV7: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO deks (id, purpose, kek_id, dek_version, wrapped_dek) VALUES ($1, 'system', $2, 1, $3)`,
+		id, rootKey.KEKID(), wrapped); err != nil {
+		t.Fatalf("insert System DEK row: %v", err)
+	}
+
+	env := cleanEnv(
+		"SCYTALE_DATABASE_URL="+databaseURL,
+		"SCYTALE_ROOT_KEY="+hex.EncodeToString(markers.RootKey),
+		"SCYTALE_PUBLIC_URL=https://scytale.example.com",
+		"SCYTALE_LISTEN_ADDR=127.0.0.1:0",
+	)
+	srv := launchServerWithEnv(t, bin, env)
+	defer srv.stop()
+	srv.waitLog(t, "server ready", 15*time.Second)
+
+	resp, err := http.Get("http://" + srv.address + "/api/v1/instance/status")
+	if err != nil {
+		t.Fatalf("GET /api/v1/instance/status: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/instance/status = %d %s, want 200", resp.StatusCode, body)
+	}
+	var headers strings.Builder
+	for name, values := range resp.Header {
+		for _, value := range values {
+			headers.WriteString(name + ": " + value + "\n")
+		}
+	}
+	checker.CheckAll(t, "status response", string(body), headers.String())
+	srv.stop()
+	logs := srv.logs.String()
+	checker.Check(t, "server logs", logs)
+	if strings.Contains(logs, hex.EncodeToString(wrapped)) {
+		t.Error("server logs contain the wrapped DEK envelope")
+	}
 }
