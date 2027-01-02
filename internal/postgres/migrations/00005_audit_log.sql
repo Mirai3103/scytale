@@ -13,13 +13,14 @@
 --
 -- repeat_count is the number of occurrences represented by THIS row, so
 -- SUM(repeat_count) over a scope is the exact number of occurrences. An
--- immediate failure row has repeat_count 1 and collapsed_minute NULL. A
--- summary row carries collapsed_minute = the UTC minute being collapsed (which
--- is also its occurred_at, so it lands in the same month partition as the
--- failures it summarizes) and repeat_count = the repeats beyond the first
--- (total - 1, >= 1). If the first occurrence could not be written immediately
--- (a transient database failure), the summary row covers every occurrence in
--- that minute instead (repeat_count = total, >= 1).
+-- immediate row has repeat_count 1 and collapsed_minute NULL. A summary row
+-- has outcome = 'failure' (successful actions are never collapsed),
+-- collapsed_minute = occurred_at = the UTC minute being collapsed (so it lands
+-- in the same month partition as the failures it summarizes) and repeat_count
+-- = the repeats beyond the first (total - 1, >= 1). If the first occurrence
+-- could not be written immediately (a transient database failure), the summary
+-- row covers every occurrence in that minute instead (repeat_count = total,
+-- >= 1). audit_log_repeat_check enforces all of this.
 --
 -- payload holds event-specific fields as a JSON object written only from each
 -- event type's fixed Go struct (internal/audit). Indexes stay minimal until the
@@ -55,7 +56,12 @@ CREATE TABLE audit_log (
     ),
     CONSTRAINT audit_log_repeat_check CHECK (
         (collapsed_minute IS NULL AND repeat_count = 1)
-        OR (collapsed_minute IS NOT NULL AND repeat_count >= 1)
+        OR (
+            collapsed_minute IS NOT NULL
+            AND outcome = 'failure'
+            AND occurred_at = collapsed_minute
+            AND repeat_count >= 1
+        )
     ),
     CONSTRAINT audit_log_actor_identity_check CHECK (
         (actor_kind IN ('user', 'machine_identity') AND actor_id IS NOT NULL AND actor_name IS NOT NULL AND actor_name <> '')

@@ -541,9 +541,13 @@ func (e *environment) resolveDatabaseSetting(name string, required, warn bool) (
 func explicitDatabaseUser(raw string) string {
 	if parsed, err := url.Parse(raw); err == nil && (parsed.Scheme == "postgres" || parsed.Scheme == "postgresql") {
 		if parsed.User != nil {
-			return parsed.User.Username()
+			if user := parsed.User.Username(); user != "" {
+				return user
+			}
 		}
-		return ""
+		// libpq/pgx accept the user as a query parameter as well as in the
+		// URI authority (postgres://host/db?user=app).
+		return parsed.Query().Get("user")
 	}
 	for _, field := range strings.Fields(raw) {
 		key, value, ok := strings.Cut(field, "=")

@@ -309,6 +309,27 @@ func TestParseMigrateLearnsServerRoleFromDatabaseURL(t *testing.T) {
 		}
 	})
 
+	t.Run("user query parameter names the server role", func(t *testing.T) {
+		for _, serverURL := range []string{
+			"postgres://db.example.com:5432/scytale?user=app&sslmode=verify-full",
+			"postgresql://db.example.com:5432/scytale?user=app&sslmode=disable",
+		} {
+			cfg, warnings, err := parseMigrate(t, []string{
+				"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,
+				"SCYTALE_DATABASE_URL=" + serverURL,
+			})
+			if err != nil {
+				t.Fatalf("ParseMigrate(%s) error = %v", serverURL, err)
+			}
+			if cfg.ServerRole != "app" {
+				t.Errorf("ServerRole = %q, want app from the user query parameter", cfg.ServerRole)
+			}
+			if len(warnings) != 0 {
+				t.Errorf("warnings = %v, want none", warnings)
+			}
+		}
+	})
+
 	t.Run("server URL without an explicit user role is rejected", func(t *testing.T) {
 		_, _, err := parseMigrate(t, []string{
 			"SCYTALE_MIGRATE_DATABASE_URL=" + migrateDB,

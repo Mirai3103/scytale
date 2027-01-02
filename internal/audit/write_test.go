@@ -648,3 +648,30 @@ func TestUserLockedOutPayloadMarshalsLockedUntilInUTC(t *testing.T) {
 		t.Errorf("payload locked_until = %q, want 2026-01-15T05:05:00Z (UTC)", payload.LockedUntil)
 	}
 }
+
+func TestSingleFailureMinuteRolloverWritesNoSummary(t *testing.T) {
+	ctx := context.Background()
+	svc, pool, clock, logs := setupService(t, time.Date(2026, 1, 10, 10, 0, 10, 0, time.UTC), 365)
+	failure := loginFailure(audit.Actor{Kind: audit.ActorUnauthenticated}, audit.Target{Name: audit.TargetUnknownAccount}, "198.51.100.1")
+
+	if err := svc.WriteFailure(ctx, failure); err != nil {
+		t.Fatalf("WriteFailure() error = %v", err)
+	}
+	requireRowCount(t, pool, 1)
+
+	// One occurrence in the previous minute has no repeats to summarize: the
+	// rollover must not attempt a repeat_count 0 summary row.
+	clock.Set(time.Date(2026, 1, 10, 10, 1, 0, 0, time.UTC))
+	if err := svc.WriteFailure(ctx, failure); err != nil {
+		t.Fatalf("WriteFailure() error = %v", err)
+	}
+	rows := requireRowCount(t, pool, 2)
+	for _, row := range rows {
+		if row.CollapsedMinute != nil || row.RepeatCount != 1 {
+			t.Errorf("row after single-failure rollover = %+v, want an immediate row with repeat_count 1 and no collapsed minute", row)
+		}
+	}
+	if strings.Contains(logs.String(), "audit event write failed") {
+		t.Fatalf("logs = %s, want no write failure for a single-failure minute rollover", logs.String())
+	}
+}

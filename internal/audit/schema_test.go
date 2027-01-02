@@ -223,33 +223,43 @@ func TestSchemaIsPartitionedByMonthWithScopeChecksAndNoForeignKeys(t *testing.T)
 	}
 
 	// Repeat CHECK: an immediate row has repeat_count 1 and no collapsed
-	// minute; a summary row has a collapsed minute and repeat_count >= 1.
-	repeatInsert := func(repeat int, collapsed any) error {
+	// minute; a summary row is a failure whose occurred_at equals its
+	// collapsed minute and repeat_count >= 1.
+	repeatInsert := func(outcome string, occurredAt time.Time, repeat int, collapsed any) error {
 		id, err := uuid.NewV7()
 		if err != nil {
 			t.Fatalf("uuid.NewV7: %v", err)
 		}
 		_, err = pool.Exec(ctx, `
 			INSERT INTO audit_log (id, occurred_at, event_type, outcome, scope, actor_kind, repeat_count, collapsed_minute)
-			VALUES ($1, $2, 'audit_log.partition_dropped', 'success', 'instance', 'system', $3, $4)`,
-			id.String(), time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC), repeat, collapsed)
+			VALUES ($1, $2, 'user.login', $3, 'instance', 'unauthenticated', $4, $5)`,
+			id.String(), occurredAt, outcome, repeat, collapsed)
 		return err
 	}
-	missingMinute := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
-	if err := repeatInsert(1, nil); err != nil {
+	minute := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	if err := repeatInsert("success", minute.Add(10*time.Second), 1, nil); err != nil {
 		t.Errorf("immediate repeat row error = %v", err)
 	}
-	if err := repeatInsert(1, missingMinute); err != nil {
+	if err := repeatInsert("failure", minute, 1, minute); err != nil {
 		t.Errorf("summary repeat row with one repeat error = %v", err)
 	}
-	if err := repeatInsert(2, missingMinute); err != nil {
+	if err := repeatInsert("failure", minute, 2, minute); err != nil {
 		t.Errorf("summary repeat row with two repeats error = %v", err)
 	}
-	if err := repeatInsert(2, nil); err == nil {
+	if err := repeatInsert("failure", minute, 2, nil); err == nil {
 		t.Error("immediate row with repeat_count 2 succeeded, want CHECK rejection")
 	}
-	if err := repeatInsert(0, missingMinute); err == nil {
+	if err := repeatInsert("failure", minute, 0, minute); err == nil {
 		t.Error("summary row with repeat_count 0 succeeded, want CHECK rejection")
+	}
+	if err := repeatInsert("success", minute, 2, minute); err == nil {
+		t.Error("success outcome with collapsed_minute succeeded, want CHECK rejection")
+	}
+	if err := repeatInsert("success", minute, 1, minute); err == nil {
+		t.Error("success outcome with collapsed_minute and repeat_count 1 succeeded, want CHECK rejection")
+	}
+	if err := repeatInsert("failure", minute.Add(10*time.Second), 1, minute); err == nil {
+		t.Error("summary row whose occurred_at differs from collapsed_minute succeeded, want CHECK rejection")
 	}
 
 	// Append-only API: the module exposes no update or delete for events.

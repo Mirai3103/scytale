@@ -75,25 +75,41 @@ func (s *Service) WriteFailure(ctx context.Context, event Event) error {
 	bucket := now.Truncate(time.Minute)
 	key := collapseKeyOf(event)
 
+	var summary, created *pendingFailure
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	existing, ok := s.pending[key]
 	switch {
 	case !ok:
-		s.pending[key] = s.startBucketLocked(ctx, key, event, bucket, now)
+		created = s.beginBucketLocked(key, event, bucket)
 	case !existing.bucket.Before(bucket):
 		// Same minute (or the clock moved slightly backwards): count it in
 		// the bucket already held in memory.
 		existing.count++
 	default:
-		// A later minute: write the previous minute's summary first, using a
-		// context not tied to the caller's cancellation, then start a fresh
-		// bucket with its immediate row.
+		// A later minute: retire the previous bucket and start a fresh one in
+		// the same critical section, so concurrent writers for this key
+		// cannot create two buckets for the new minute. The retired bucket's
+		// summary (if it needs one) is written after s.mu is released; if its
+		// immediate insert is still in flight, the completion path writes it.
 		delete(s.pending, key)
+		existing.retired = true
+		if s.summaryNeededLocked(existing) {
+			summary = existing
+		}
+		created = s.beginBucketLocked(key, event, bucket)
+	}
+	s.mu.Unlock()
+
+	// Database writes happen outside s.mu so a stalled write for one key
+	// never blocks other keys, Tick or Shutdown.
+	if summary != nil {
 		flushCtx, cancel := summaryContext(ctx)
-		s.writeSummary(flushCtx, existing)
+		s.writeSummary(flushCtx, summary)
 		cancel()
-		s.pending[key] = s.startBucketLocked(ctx, key, event, bucket, now)
+	}
+	if created != nil {
+		err := insertEvent(ctx, s.pool, created.event, now, 1, nil)
+		s.finishImmediate(ctx, created, err)
 	}
 	return nil
 }
@@ -166,12 +182,22 @@ func (s *Service) stopTimer() {
 	<-done
 }
 
+// pendingFailure is the in-memory bucket for one collapse key's current UTC
+// minute. count, written, inserting and retired are protected by Service.mu.
+// Once a bucket is retired and no insert is in flight they never change again,
+// so a retired bucket's summary can be written without Service.mu.
 type pendingFailure struct {
 	key     collapseKey
 	event   Event
 	bucket  time.Time
 	count   int32
 	written bool
+	// inserting is true while the bucket's immediate row is being written to
+	// PostgreSQL outside Service.mu.
+	inserting bool
+	// retired is true once the bucket has been removed from Service.pending by
+	// a rollover, Tick or Shutdown; no new occurrences are counted in it.
+	retired bool
 }
 
 // collapseKey is the identity of an identical failure: event type and its
@@ -273,18 +299,52 @@ func summaryContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), summaryWriteTimeout)
 }
 
-// startBucketLocked creates the bucket for the first failure of a minute and
-// writes its immediate row. If that write fails the occurrence stays counted
-// in the bucket (written stays false) so the flush covers it; the caller's
+// beginBucketLocked creates the bucket for the first failure of a minute and
+// marks its immediate insert as in flight. The caller writes the row after
+// releasing s.mu and reports the outcome through finishImmediate. The caller's
 // mutex must be held.
-func (s *Service) startBucketLocked(ctx context.Context, key collapseKey, event Event, bucket, now time.Time) *pendingFailure {
-	pending := &pendingFailure{key: key, event: event, bucket: bucket, count: 1}
-	if err := insertEvent(ctx, s.pool, event, now, 1, nil); err != nil {
-		s.logWriteError(ctx, event, err)
-		return pending
-	}
-	pending.written = true
+func (s *Service) beginBucketLocked(key collapseKey, event Event, bucket time.Time) *pendingFailure {
+	pending := &pendingFailure{key: key, event: event, bucket: bucket, count: 1, inserting: true}
+	s.pending[key] = pending
 	return pending
+}
+
+// finishImmediate records the outcome of a bucket's immediate insert, which
+// ran without s.mu. If the insert failed the occurrence stays counted in the
+// bucket (written stays false) so a later flush covers it. If the bucket was
+// retired while the insert was in flight (rollover, Tick or Shutdown), this
+// completion writes its summary.
+func (s *Service) finishImmediate(ctx context.Context, pending *pendingFailure, err error) {
+	if err != nil {
+		s.logWriteError(ctx, pending.event, err)
+	}
+	s.mu.Lock()
+	pending.inserting = false
+	if err == nil {
+		pending.written = true
+	}
+	summary := pending.retired && s.summaryNeededLocked(pending)
+	s.mu.Unlock()
+	if summary {
+		flushCtx, cancel := summaryContext(ctx)
+		s.writeSummary(flushCtx, pending)
+		cancel()
+	}
+}
+
+// summaryNeededLocked reports whether a retired bucket that has no insert in
+// flight needs a summary row: a written immediate row needs one only when
+// there were repeats beyond it; a failed immediate row needs one when it has
+// any occurrence to cover. A bucket whose immediate insert is still in flight
+// is left to finishImmediate. The caller's mutex must be held.
+func (s *Service) summaryNeededLocked(pending *pendingFailure) bool {
+	if pending.inserting {
+		return false
+	}
+	if pending.written {
+		return pending.count > 1
+	}
+	return pending.count > 0
 }
 
 // flushPending removes pending buckets whose minute has ended (or every
@@ -300,10 +360,10 @@ func (s *Service) flushPending(ctx context.Context, now time.Time, all bool) {
 			continue
 		}
 		delete(s.pending, key)
-		if pending.written && pending.count <= 1 {
-			continue
+		pending.retired = true
+		if s.summaryNeededLocked(pending) {
+			summaries = append(summaries, pending)
 		}
-		summaries = append(summaries, pending)
 	}
 	s.mu.Unlock()
 	sort.Slice(summaries, func(i, j int) bool { return summaries[i].key.less(summaries[j].key) })
@@ -320,9 +380,16 @@ func (s *Service) flushPending(ctx context.Context, now time.Time, all bool) {
 // it lands in the same month partition as the failures and stops the collapse
 // row from being counted as a new occurrence.
 func (s *Service) writeSummary(ctx context.Context, pending *pendingFailure) {
+	// pending is retired with no insert in flight, so count and written are
+	// final.
 	repeatCount := pending.count
 	if pending.written {
 		repeatCount = pending.count - 1
+	}
+	if repeatCount <= 0 {
+		// A single occurrence already written as its immediate row has no
+		// repeats to summarize.
+		return
 	}
 	if err := insertEvent(ctx, s.pool, pending.event, pending.bucket, repeatCount, &pending.bucket); err != nil {
 		s.logWriteError(ctx, pending.event, err)
