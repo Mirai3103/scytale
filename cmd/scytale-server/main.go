@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Mirai3103/scytale/internal/audit"
 	"github.com/Mirai3103/scytale/internal/config"
 	"github.com/Mirai3103/scytale/internal/httpapi"
 	"github.com/Mirai3103/scytale/internal/identity"
@@ -24,12 +25,14 @@ import (
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/webui"
 	"github.com/Mirai3103/scytale/web"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
 	drainPeriod       = 5 * time.Second
 	inflightTimeout   = 20 * time.Second
+	auditFlushTimeout = 5 * time.Second
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 15 * time.Second
 	writeTimeout      = 30 * time.Second
@@ -128,7 +131,14 @@ func runMigrate(output io.Writer) int {
 		return 1
 	}
 	defer pool.Close()
-	if err := postgres.Migrate(ctx, pool); err != nil {
+	var hook postgres.MigrateHook
+	if cfg.ServerRole != "" {
+		role := cfg.ServerRole
+		hook = func(ctx context.Context, tx pgx.Tx) error {
+			return audit.TransferOwnership(ctx, tx, role)
+		}
+	}
+	if err := postgres.MigrateWithHook(ctx, pool, hook); err != nil {
 		logger.Error("migrate error", slog.String("error", err.Error()))
 		return 1
 	}
@@ -156,6 +166,18 @@ func serve(
 	if err != nil {
 		return err
 	}
+	auditService := audit.New(pool, audit.Options{
+		Logger:        logger,
+		RetentionDays: cfg.AuditRetentionDays,
+	})
+	// Shutdown stops the audit timer and writes pending failure counts before
+	// the pool closes. Defers run last-in first-out, so this runs before
+	// pool.Close.
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), auditFlushTimeout)
+		defer cancel()
+		auditService.Shutdown(flushCtx)
+	}()
 
 	health := httpapi.NewHealth(func(ctx context.Context) error {
 		if err := pool.Ping(ctx); err != nil {
@@ -222,6 +244,11 @@ func serve(
 	startupErr := applyStartup(startupCtx, cfg, release, pool, migrate, func(ctx context.Context) error {
 		_, err := deks.EnsureSystemDEK(ctx)
 		return err
+	}, func(ctx context.Context) error {
+		if err := audit.CheckOwnership(ctx, pool); err != nil {
+			return err
+		}
+		return auditService.EnsurePartitions(ctx)
 	})
 	switch {
 	case startupErr != nil && !shutdownRequested.Load():
@@ -234,6 +261,7 @@ func serve(
 		logger.Info("startup completed while shutting down")
 	default:
 		health.MarkReady()
+		auditService.Start()
 		logger.Info("server ready")
 	}
 
@@ -279,7 +307,8 @@ func logServeError(logger *slog.Logger, err error) {
 // is enabled, applies migrations only if the schema is behind. A schema ahead
 // of this build or requiring a newer release is refused with or without
 // auto-migration. After the schema is usable it runs ensureSystemDEK under the
-// keyring lock; readiness is only marked after that returns.
+// keyring lock and then ensureAudit (ownership check and partition creation);
+// readiness is only marked after both return.
 func applyStartup(
 	ctx context.Context,
 	cfg config.Config,
@@ -287,6 +316,7 @@ func applyStartup(
 	pool *pgxpool.Pool,
 	migrate func(context.Context, *pgxpool.Pool) error,
 	ensureSystemDEK func(context.Context) error,
+	ensureAudit func(context.Context) error,
 ) error {
 	if err := pool.Ping(ctx); err != nil {
 		return fmt.Errorf("connect to database: %w", err)
@@ -316,6 +346,9 @@ func applyStartup(
 	}
 	if err := ensureSystemDEK(ctx); err != nil {
 		return fmt.Errorf("ensure System DEK: %w", err)
+	}
+	if err := ensureAudit(ctx); err != nil {
+		return fmt.Errorf("prepare audit log: %w", err)
 	}
 	return nil
 }

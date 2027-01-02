@@ -87,12 +87,24 @@ func (e *ConfigError) Error() string {
 	return strings.Join(e.Problems, "; ")
 }
 
-// MigrateConfig is the validated configuration for the migrate command. The
-// migrate command uses only the database URL and the log level, so it
-// requires no server settings and validates none of them.
+// MigrateConfig is the validated configuration for the migrate command. It
+// needs only a database URL and the log level, so it requires no server
+// settings.
+//
+// When SCYTALE_MIGRATE_DATABASE_URL is set, migrate also reads
+// SCYTALE_DATABASE_URL if it is present, only to learn the database role the
+// running server will use. After migrating, migrate transfers ownership of the
+// Audit Log table and its partitions to that role so the server can manage
+// partitions (ADR-0010); the URL itself is validated as a setting migrate
+// uses but never connected to. When SCYTALE_DATABASE_URL is unset no transfer
+// happens and only the migrate role is known.
 type MigrateConfig struct {
 	DatabaseURL redact.Value
-	LogLevel    slog.Level
+	// ServerRole is the database role in SCYTALE_DATABASE_URL when that
+	// setting is present, or the migrate URL's role when no separate migrate
+	// URL is set. Empty means no role is known and no ownership transfer runs.
+	ServerRole string
+	LogLevel   slog.Level
 }
 
 var knownNames = map[string]struct{}{
@@ -303,9 +315,8 @@ func ParseServer(environ []string, readFile func(string) ([]byte, error)) (Confi
 	}
 
 	// SCYTALE_MIGRATE_DATABASE_URL is intentionally not parsed here: the
-	// server does not use it, and the migrate command validates only its own
-	// settings. Keeping both spellings in knownNames avoids a false unknown
-	// warning.
+	// server does not use it. Keeping both spellings in knownNames avoids a
+	// false unknown warning.
 
 	if value, ok := env.resolveRootKey(); ok {
 		cfg.RootKey = value
@@ -419,15 +430,18 @@ func ParseServer(environ []string, readFile func(string) ([]byte, error)) (Confi
 
 // ParseMigrate builds the migrate command configuration from an environment
 // slice and file reader. It validates only the settings migrate uses: the
-// database URL (SCYTALE_MIGRATE_DATABASE_URL when set, otherwise
-// SCYTALE_DATABASE_URL) and SCYTALE_LOG_LEVEL.
+// database URL it migrates with (SCYTALE_MIGRATE_DATABASE_URL when set,
+// otherwise SCYTALE_DATABASE_URL), SCYTALE_DATABASE_URL when it is set
+// alongside a separate migrate URL to learn the server role that must own the
+// Audit Log table, and SCYTALE_LOG_LEVEL.
 func ParseMigrate(environ []string, readFile func(string) ([]byte, error)) (MigrateConfig, []string, error) {
 	env := readEnvironment(environ, readFile)
 	cfg := MigrateConfig{LogLevel: parseLogLevel(defaultLogLevel)}
 	var warnings []string
 
 	databaseSetting := envDatabaseURL
-	if present(env.values, envMigrateDatabaseURL) || present(env.values, envMigrateDatabaseURL+fileSuffix) {
+	migrateURLSet := present(env.values, envMigrateDatabaseURL) || present(env.values, envMigrateDatabaseURL+fileSuffix)
+	if migrateURLSet {
 		databaseSetting = envMigrateDatabaseURL
 	}
 	if value, ok := env.resolve(databaseSetting, true); ok {
@@ -436,11 +450,34 @@ func ParseMigrate(environ []string, readFile func(string) ([]byte, error)) (Migr
 			env.addProblem("%s is required", databaseSetting)
 		} else if parsed, valid := parseDatabaseConfig(value); !valid {
 			env.addProblem("%s: must be a valid PostgreSQL connection URL", databaseSetting)
-		} else if warning := databaseURLWarning(databaseSetting, parsed); warning != "" {
-			warnings = append(warnings, warning)
+		} else {
+			if warning := databaseURLWarning(databaseSetting, parsed); warning != "" {
+				warnings = append(warnings, warning)
+			}
+			if !migrateURLSet {
+				cfg.ServerRole = parsed.ConnConfig.User
+			}
 		}
 	} else if !present(env.values, databaseSetting) && !present(env.values, databaseSetting+fileSuffix) {
 		env.addProblem("%s or %s is required", envMigrateDatabaseURL, envDatabaseURL)
+	}
+
+	if migrateURLSet {
+		// SCYTALE_DATABASE_URL is optional here; when set it names the role
+		// the running server connects as, which must own the Audit Log table
+		// after migration. A configured but unusable value is reported.
+		if value, ok := env.resolve(envDatabaseURL, true); ok {
+			if strings.TrimSpace(value) == "" {
+				env.addProblem("%s: must be a valid PostgreSQL connection URL", envDatabaseURL)
+			} else if parsed, valid := parseDatabaseConfig(value); !valid {
+				env.addProblem("%s: must be a valid PostgreSQL connection URL", envDatabaseURL)
+			} else {
+				if warning := databaseURLWarning(envDatabaseURL, parsed); warning != "" {
+					warnings = append(warnings, warning)
+				}
+				cfg.ServerRole = parsed.ConnConfig.User
+			}
+		}
 	}
 
 	if value, ok := env.resolve(envLogLevel, false); ok {

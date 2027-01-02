@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/Mirai3103/scytale/internal/postgres"
 	"github.com/Mirai3103/scytale/internal/postgres/migrations"
 	"github.com/Mirai3103/scytale/internal/testdb"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -228,7 +230,7 @@ func databaseBeforeSchemaReleaseForTest(t *testing.T) string {
 	if err := postgres.Migrate(ctx, pool); err != nil {
 		t.Fatalf("Migrate() error = %v", err)
 	}
-	for _, table := range []string{"schema_release", "deks"} {
+	for _, table := range []string{"schema_release", "deks", "audit_log"} {
 		if _, err := pool.Exec(ctx, `DROP TABLE `+table); err != nil {
 			t.Fatalf("drop %s: %v", table, err)
 		}
@@ -405,6 +407,47 @@ func TestMigrateFailsWhenUnlockReportsLockNotHeld(t *testing.T) {
 	err := postgres.Migrate(ctx, pool)
 	if err == nil || !strings.Contains(err.Error(), "migration lock was not held") {
 		t.Errorf("Migrate() error = %v, want error that the migration lock was not held", err)
+	}
+}
+
+func TestMigrateWithHookRunsAfterMigrationsUnderLockAndFailsRun(t *testing.T) {
+	ctx := context.Background()
+	pool := openTestPool(t, testdb.EmptyURL(t))
+	called := false
+	err := postgres.MigrateWithHook(ctx, pool, func(ctx context.Context, tx pgx.Tx) error {
+		called = true
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT to_regclass('audit_log') IS NOT NULL`).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return errors.New("audit_log is missing when the hook runs")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("MigrateWithHook() error = %v", err)
+	}
+	if !called {
+		t.Fatal("MigrateWithHook() did not call the hook")
+	}
+	current, err := postgres.SchemaCurrent(ctx, pool)
+	if err != nil || !current {
+		t.Fatalf("SchemaCurrent() = %v, %v; want true, nil", current, err)
+	}
+
+	failingPool := openTestPool(t, testdb.EmptyURL(t))
+	hookErr := errors.New("hook failed")
+	err = postgres.MigrateWithHook(ctx, failingPool, func(context.Context, pgx.Tx) error {
+		return hookErr
+	})
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("MigrateWithHook() with failing hook error = %v, want hook failure", err)
+	}
+	waitForAdvisoryLockCountsForTest(t, failingPool, 0, 0)
+	current, err = postgres.SchemaCurrent(ctx, failingPool)
+	if err != nil || !current {
+		t.Fatalf("SchemaCurrent() after failed hook = %v, %v; want true, nil (migrations stay applied)", current, err)
 	}
 }
 

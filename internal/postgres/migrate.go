@@ -29,6 +29,13 @@ const migrationLockKey int64 = 0x736379746d696772 // "scyt migr"
 // migrationUnlockTimeout bounds the explicit unlock after goose finishes.
 const migrationUnlockTimeout = 5 * time.Second
 
+// MigrateHook runs inside one transaction after every embedded migration is
+// applied and verified, while the migration session lock is still held. It is
+// how a post-migration step that needs a pgx transaction (for example
+// transferring Audit Log ownership to the server role) runs without exposing
+// the session lock to another replica.
+type MigrateHook func(ctx context.Context, tx pgx.Tx) error
+
 // Migrate applies every embedded migration once, forward only. It holds the
 // session advisory lock for the whole run, so replicas starting together wait
 // for each other while staying live but not ready. Goose runs each migration
@@ -43,6 +50,41 @@ const migrationUnlockTimeout = 5 * time.Second
 // It reuses the pool's resolved connection configuration so pool-only URL
 // options do not break the migration connection.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	return migrateWithHook(ctx, pool, nil)
+}
+
+// MigrateWithHook is Migrate with a hook that runs in its own transaction on a
+// separate connection after every migration and schema release record are
+// verified, before the migration lock is released. A failing hook fails the
+// run; other replicas waiting for the lock never observe a half-applied
+// post-migration step.
+func MigrateWithHook(ctx context.Context, pool *pgxpool.Pool, hook MigrateHook) error {
+	return migrateWithHook(ctx, pool, hook)
+}
+
+// runMigrateHook runs hook in one transaction on a fresh connection while the
+// caller still holds the migration session lock.
+func runMigrateHook(ctx context.Context, connConfig *pgx.ConnConfig, hook MigrateHook) error {
+	conn, err := pgx.ConnectConfig(ctx, connConfig)
+	if err != nil {
+		return fmt.Errorf("connect for post-migration step: %w", err)
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin post-migration step: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := hook(ctx, tx); err != nil {
+		return fmt.Errorf("post-migration step: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit post-migration step: %w", err)
+	}
+	return nil
+}
+
+func migrateWithHook(ctx context.Context, pool *pgxpool.Pool, hook MigrateHook) error {
 	connConfig := pool.Config().ConnConfig
 	if connConfig == nil {
 		return errors.New("database pool has no connection configuration")
@@ -93,6 +135,11 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	if err := verifyTrackedRecords(records, applied); err != nil {
 		return err
+	}
+	if hook != nil {
+		if err := runMigrateHook(ctx, connConfig, hook); err != nil {
+			return err
+		}
 	}
 
 	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationUnlockTimeout)
